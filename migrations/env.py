@@ -13,12 +13,18 @@ import os
 from alembic import context
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from app import models  # noqa: F401  (import registers the tables in Base.metadata)
-from app.config import get_settings
-from app.database import Base
+# Importing a models file registers its tables in Base.metadata. Since v0.7
+# each module has its own models.py: every one of them must be listed here,
+# or "--autogenerate" would believe its tables should be DROPPED.
+from app.core.config import get_settings
+from app.core.db import Base
+from app.modules.chat import models as chat_models  # noqa: F401
+from app.modules.files import models as files_models  # noqa: F401
+from app.modules.folders import models as folders_models  # noqa: F401
+from app.modules.users import models as users_models  # noqa: F401
 
 # Metadata of our ORM models: used by "--autogenerate" to compute the
-# difference between models.py and the real database.
+# difference between the modules' models.py files and the real database.
 target_metadata = Base.metadata
 
 

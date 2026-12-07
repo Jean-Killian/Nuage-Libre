@@ -5,8 +5,11 @@ Test strategy
 - Integration tests: requests go through the real FastAPI app, the real
   service and repository layers, and a real PostgreSQL database
   (``nuage_libre_test``, separate from the real data).
-- The only thing replaced is Ollama, by ``FakeOllama``: tests run without a
-  GPU, in milliseconds, and always get the same answer (deterministic).
+- The only thing replaced is the AI engine (Ollama), by ``FakeOllama``,
+  which fits the chat module's ``ChatModel`` port: tests run without a GPU,
+  in milliseconds, and always get the same answer (deterministic).
+- Unit tests of the services (tests/modules/*/test_service.py) go further:
+  in-memory fakes of the units of work, no database at all.
 - Uploaded files go to a temporary folder created for the test session,
   never to the real storage folder on the Lexar disk.
 - Every test starts with empty tables and an empty storage folder, so tests
@@ -15,7 +18,8 @@ Test strategy
   signed session token (``Authorization: Bearer``) for the seed account
   (the former Ghost User, administrator after the startup bootstrap), and
   ``act_as`` switches to another account's token. Every request therefore
-  goes through ``app.auth.get_current_user`` exactly as in production.
+  goes through ``app.modules.users.get_current_user`` exactly as in
+  production.
   Tokens are signed with a random key generated for the test session, so
   a token produced by the tests is worthless against the real server.
 
@@ -34,9 +38,10 @@ from dotenv import dotenv_values
 ROOT = Path(__file__).resolve().parent.parent
 _env = dotenv_values(ROOT / ".env")
 
-# IMPORTANT: this must run BEFORE any "app" module is imported, because
-# app/database.py creates the engine from NUAGE_DATABASE_URL at import time.
-# We point the application at the test database, never the real one.
+# IMPORTANT: this must run BEFORE any "app" module is imported: the settings
+# (app/core/config.py) are read once and cached, and the database engine
+# (app/core/db.py) is built from them. We point the application at the test
+# database, never the real one.
 TEST_DB_URL = os.environ.get("NUAGE_TEST_DATABASE_URL") or _env.get("NUAGE_TEST_DATABASE_URL")
 TEST_MIGRATION_URL = os.environ.get("NUAGE_TEST_MIGRATION_DATABASE_URL") or _env.get(
     "NUAGE_TEST_MIGRATION_DATABASE_URL"
@@ -61,21 +66,23 @@ from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
-from app.auth import GHOST_USER_ID, GHOST_USERNAME, get_current_user_id  # noqa: E402
-from app.config import get_settings  # noqa: E402
-from app.database import engine  # noqa: E402
-from app.dependencies import get_ollama_client  # noqa: E402
+from app.core.config import get_settings  # noqa: E402
+from app.core.db import get_engine  # noqa: E402
+from app.core.security.passwords import hash_password  # noqa: E402
+from app.core.security.tokens import create_access_token  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models import LOCKED_PASSWORD_HASH  # noqa: E402
-from app.security import create_access_token, hash_password  # noqa: E402
-from app.services.ollama_client import ChatChunk, ModelInfo, OllamaError  # noqa: E402
+from app.modules.chat.deps import get_chat_model  # noqa: E402
+from app.modules.chat.errors import AIEngineError  # noqa: E402
+from app.modules.chat.ports import ChatChunk, ModelInfo  # noqa: E402
+from app.modules.users.current_user import GHOST_USER_ID, GHOST_USERNAME, get_current_user_id  # noqa: E402
+from app.modules.users.models import LOCKED_PASSWORD_HASH  # noqa: E402
 
 
 class FakeOllama:
-    """Stand-in for OllamaClient with the same public methods.
+    """Stand-in for OllamaClient: it fits the same ``ChatModel`` port.
 
     - ``chunks``: what the "model" will stream back.
-    - ``error``: if set, ``stream_chat`` raises it (simulates Ollama down / OOM).
+    - ``error``: if set, ``stream_chat`` raises it (simulates the engine down / OOM).
     - ``calls``: every prompt received, so tests can check what was sent.
     """
 
@@ -86,7 +93,7 @@ class FakeOllama:
             ChatChunk(content="Killian!"),
             ChatChunk(done=True, token_count=3, total_ms=150),
         ]
-        self.error: OllamaError | None = None
+        self.error: AIEngineError | None = None
         self.calls: list[dict] = []
         # Installed models: the configured default, a small one, and an
         # embedding-only model that must never appear in the chat menu.
@@ -139,7 +146,7 @@ async def clean_tables():
     back in the state the migrations leave it in (locked administrator),
     since the bootstrap tests claim it.
     """
-    async with engine.begin() as conn:
+    async with get_engine().begin() as conn:
         await conn.execute(text("DELETE FROM files"))
         await conn.execute(text("DELETE FROM folders"))
         await conn.execute(text("DELETE FROM conversations"))
@@ -169,7 +176,7 @@ def clean_storage():
 @pytest.fixture
 def fake_ollama():
     fake = FakeOllama()
-    app.dependency_overrides[get_ollama_client] = lambda: fake
+    app.dependency_overrides[get_chat_model] = lambda: fake
     yield fake
     app.dependency_overrides.clear()
 
@@ -258,7 +265,7 @@ async def create_user(
     milliseconds, only the login tests pay for it.
     """
     password_hash = await hash_password(password) if password else LOCKED_PASSWORD_HASH
-    async with engine.begin() as conn:
+    async with get_engine().begin() as conn:
         return await conn.scalar(
             text(
                 "INSERT INTO users (username, display_name, password_hash, role) "

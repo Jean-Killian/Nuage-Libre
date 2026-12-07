@@ -54,6 +54,10 @@ What becomes easier, what becomes harder, what we accept to lose.
 | [0004](0004-files-on-disk-index-in-database.md) | Keep file bytes on disk and their index in PostgreSQL | Accepted | 2026-11-12 |
 | [0005](0005-jwt-in-httponly-cookie.md) | Authenticate with a JWT in an HttpOnly cookie, checked against the database | Accepted | 2026-11-13 |
 | [0006](0006-uv-for-dependencies.md) | Manage Python and dependencies with uv and a lock file | Accepted | 2026-12-07 |
+| [0007](0007-feature-modules.md) | Organise the backend by feature (modular monolith) | Accepted | 2026-12-07 |
+| [0008](0008-ports-adapters-unit-of-work.md) | Make services depend on ports, with a Unit of Work per transaction | Accepted | 2026-12-07 |
+| [0009](0009-domain-errors-translated-once.md) | Raise domain errors in services, translate them to HTTP once | Accepted | 2026-12-07 |
+| [0010](0010-import-linter-contracts.md) | Check the architecture rules automatically with import-linter | Accepted | 2026-12-07 |
 
 Earlier decisions not yet written as ADRs are explained in
 [ARCHITECTURE.md](../ARCHITECTURE.md) §4 (NDJSON streaming, UUID keys,

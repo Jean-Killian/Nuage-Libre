@@ -5,11 +5,15 @@
 | Level | What is tested | Tools | Real or fake dependencies |
 |---|---|---|---|
 | Unit | `OllamaClient`: parsing of Ollama's NDJSON protocol, error handling | pytest, `httpx.MockTransport` | Network replaced by hand-written responses |
-| Unit | File rules (`file_policy.py`: names, MIME types, inline allow-list, sandbox) and `FileStorage` (path containment, atomic writes) | pytest, `tmp_path` | No database, no HTTP; a fresh temporary folder per test |
+| Unit | File and folder rules (`files/policy.py`: names, MIME types, inline allow-list, sandbox; `folders/policy.py`: folder names, free names) and `FileStorage` (path containment, atomic writes) | pytest, `tmp_path` | No database, no HTTP; a fresh temporary folder per test |
+| Unit (v0.7) | Services alone: `FolderService`, `ChatService`, `ConversationService` | pytest | Their **ports** replaced by in-memory fakes (unit of work, repository, AI engine): no database, no GPU, microseconds per test |
+| Integration (v0.7) | The core: domain error → HTTP translation, `SqlUnitOfWork` (commit, rollback, error translation) | pytest, a throw-away FastAPI app | Real test database for the unit of work |
 | Integration | HTTP routes → service → repository → **real PostgreSQL** | pytest, pytest-asyncio, `httpx.ASGITransport` | Real test database; Ollama replaced by `FakeOllama` |
 | Security | SQL injection, input validation, id format, path traversal, stored XSS, IDOR between users, CSRF, authentication (forged / expired / revoked tokens, timing), RBAC | same as integration | Real signed session tokens (`act_as`) and real sign-ins through `/api/auth/login`; real Argon2id hashing |
 | End-to-end (manual + scripted) | Full UI in a real browser with the real model on the GPU | Firefox (WebDriver BiDi script), curl | Everything real |
 | Static analysis | Code style, likely bugs, security smells (Bandit rules) | Ruff | — |
+| Architecture (v0.7) | Rules between modules and layers: core independent, business code free of FastAPI/SQLAlchemy/httpx, public APIs only, one-way dependencies (9 contracts) | import-linter (`uv run lint-imports`) | — |
+| Schema drift (v0.7) | The ORM models of all modules match the migrated database exactly | `uv run alembic check` (test database) | — |
 
 **Test environment**
 
@@ -21,7 +25,10 @@
   independent and can run in any order.
 - Safety net: `conftest.py` refuses to run if the database name does not end in
   `_test`, so the real data can never be wiped by the test suite.
-- `FakeOllama` returns a fixed answer (`"Hello Killian!"` with some reasoning and
+- The test files mirror the application: `tests/core/`, `tests/adapters/`,
+  `tests/modules/<module>/` (moved in v0.7 with `git mv`; only their imports
+  and the signatures they call changed, never what they assert).
+- `FakeOllama` (it fits the `ChatModel` port of the chat module) returns a fixed answer (`"Hello Killian!"` with some reasoning and
   statistics): results are deterministic and the suite runs in < 1 s without a GPU.
 - Uploaded files go to a temporary folder created for the session
   (`NUAGE_STORAGE_DIR` is overridden before the app is imported), emptied before
@@ -43,11 +50,12 @@
 ```bash
 uv run pytest -v
 uv run ruff check . && uv run ruff format --check .
+uv run lint-imports
 ```
 
 ## 2. Test cases
 
-### Chat (`tests/test_chat.py`)
+### Chat (`tests/modules/chat/test_chat.py`)
 
 | ID | Requirement | Input | Expected result |
 |---|---|---|---|
@@ -63,7 +71,7 @@ uv run ruff check . && uv run ruff format --check .
 | T-CHAT-10 | Title derived from the first line, truncated | 100 chars + 2nd line | Title of 60 chars ending with `…` |
 | T-SEC-01 | SQL injection payload is stored as data | `'); DROP TABLE messages; --` | Stored verbatim; `messages` table still exists |
 
-### Conversations & health (`tests/test_conversations.py`)
+### Conversations & health (`tests/modules/chat/test_conversations.py`)
 
 | ID | Requirement | Expected result |
 |---|---|---|
@@ -78,7 +86,7 @@ uv run ruff check . && uv run ruff format --check .
 | T-UI-03 | The interface is revalidated, never reused stale after an update | Page and `/static` send `Cache-Control: no-cache` and an ETag; `If-None-Match` → 304 |
 | T-SEC-04 | Sovereignty: the UI loads nothing from the internet | No `http(s)://` or `//` URL in `src`/`href` of the page nor in `url(...)` of our stylesheets |
 
-### Model selection (`tests/test_models.py`)
+### Model selection (`tests/modules/chat/test_models.py`)
 
 | ID | Requirement | Expected result |
 |---|---|---|
@@ -91,11 +99,11 @@ uv run ruff check . && uv run ruff format --check .
 | T-MOD-07 / T-SEC-02 | Model not installed (allow-list) | 422 "This model is not installed."; Ollama never called |
 | T-MOD-08 | Installed but embedding-only model | 422; Ollama never called |
 
-### Multi-user foundation (`tests/test_users.py`)
+### Multi-user foundation (`tests/modules/users/test_users.py`)
 
 | ID | Requirement | Expected result |
 |---|---|---|
-| T-USER-01 | The Ghost User (seed account) is seeded by the migrations, locked and administrator | Row `ghost` with `GHOST_USER_ID`, `password_hash = '!'`, `role = 'admin'`; the UUID and the `!` frozen in migrations `c3e9a1d4b7f2` and `a1f4c2e9b7d3` equal the ones of `app/auth.py` / `app/models.py` |
+| T-USER-01 | The Ghost User (seed account) is seeded by the migrations, locked and administrator | Row `ghost` with `GHOST_USER_ID`, `password_hash = '!'`, `role = 'admin'`; the UUID and the `!` frozen in migrations `c3e9a1d4b7f2` and `a1f4c2e9b7d3` equal the ones of `app/modules/users/current_user.py` / `app/modules/users/models.py` |
 | T-USER-02 | New data belongs to the account of the session token | `conversations.user_id` and `files.user_id` = the signed-in account |
 | T-USER-03 / T-SEC-09 | IDOR: another user's conversation is unreachable | As a second user: list empty, GET 404, continue 404, DELETE 404; the Ghost User's conversation untouched |
 | T-USER-04 / T-SEC-09 | IDOR: another user's file is unreachable | List empty; download 404, content not leaked |
@@ -103,7 +111,7 @@ uv run ruff check . && uv run ruff format --check .
 | T-USER-06 | Deleting a user: conversations cascade, files protected | Conversations and messages deleted; user owning a file → `IntegrityError` on `fk_files_user_id_users` (RESTRICT) |
 | T-USER-07 | Usernames are unique | Second `ghost` → `IntegrityError` on `uq_users_username` |
 
-### Authentication (`tests/test_auth.py`, v0.6)
+### Authentication (`tests/modules/users/test_auth.py`, v0.6)
 
 | ID | Case | Input | Expected |
 |---|---|---|---|
@@ -127,7 +135,7 @@ uv run ruff check . && uv run ruff format --check .
 | T-AUTH-18 | No administrator and no password in `.env` | Bootstrap without password | `InitialAdminError` naming `NUAGE_ADMIN_PASSWORD` (startup stops with a clear message) |
 | T-AUTH-19 | Rescue administrator | Seed claimed, then deactivated by SQL | Same username → `InitialAdminError` "already used"; another one → `created`, role `admin` |
 
-### Account management and isolation (`tests/test_user_admin.py`, v0.6)
+### Account management and isolation (`tests/modules/users/test_user_admin.py`, v0.6)
 
 | ID | Case | Input | Expected |
 |---|---|---|---|
@@ -144,7 +152,7 @@ uv run ruff check . && uv run ruff format --check .
 | T-SEC-21 | IDOR end to end, real sign-ins | Alice, Bob (member) and an admin each sign in with their own cookie jar; Bob and the admin know the ids of Alice's conversation, folder and file | List empty; read, continue, delete the conversation → 404; folder listing, folder detail, download, upload into the folder → 404; their summary counts 0 files; Alice's data intact |
 | T-SEC-22 | One disk folder per user | Alice and Bob upload a file with the same name | Bytes at `<storage>/<alice id>/<file id>` and `<storage>/<bob id>/<file id>`, both folders mode 700 |
 
-### Private cloud (`tests/test_files.py`)
+### Private cloud (`tests/modules/files/test_files.py`)
 
 | ID | Requirement | Expected result |
 |---|---|---|
@@ -171,7 +179,7 @@ uv run ruff check . && uv run ruff format --check .
 | T-SEC-07 | Path traversal, database layer | `UPDATE files SET file_path` to `/etc/passwd`, `../../../etc/passwd`, `<uuid>/../../../etc/passwd` → `IntegrityError` (`ck_files_path_relative`) |
 | T-SEC-08 | Path traversal, storage layer | Bytes replaced by a symlink to `/etc/passwd` → 404, no `root:` in the body, error logged |
 
-### File rules and storage (`tests/test_file_policy.py`, `tests/test_file_storage.py`)
+### File and folder rules, storage (`tests/modules/files/test_policy.py`, `tests/modules/folders/test_policy.py` for T-POL-08 to 10, `tests/modules/files/test_storage.py`)
 
 | ID | Requirement | Expected result |
 |---|---|---|
@@ -192,7 +200,7 @@ uv run ruff check . && uv run ruff format --check .
 | T-STO-05 | Failed write | Stream raising half-way → folder empty |
 | T-STO-06 | Free space before the first upload | Measured on the nearest existing parent, without creating anything |
 
-### Folders (`tests/test_folders.py`, v0.5.1)
+### Folders (`tests/modules/folders/test_folders.py`, v0.5.1)
 
 | ID | Requirement | Expected result |
 |---|---|---|
@@ -218,31 +226,77 @@ uv run ruff check . && uv run ruff format --check .
 | T-FOLD-18 | Two requests racing for the same name | The service check is bypassed (simulated race): the `UNIQUE` constraint answers, reported as 409, still one folder |
 | T-SEC-13 | CSRF on folder creation | `text/plain` body (what another site can send without a preflight) → 422, nothing created |
 
-### Ollama client (`tests/test_ollama_client.py`)
+### Ollama client (`tests/adapters/test_ollama_client.py`)
 
 | ID | Requirement | Expected result |
 |---|---|---|
 | T-OLL-01 | Parse reasoning, content and final statistics | Chunks split correctly; 2 500 000 000 ns → 2500 ms |
 | T-OLL-02 | Request carries model and context size | `options.num_ctx` sent, `stream=true` |
-| T-OLL-03 | HTTP error (unknown model) | `OllamaError` with status and message |
-| T-OLL-04 | Error in the middle of the stream (GPU OOM) | `OllamaError("out of memory")` |
-| T-OLL-05 | Stream cut before completion | `OllamaError`, not a silently truncated answer |
-| T-OLL-06 | Ollama not running | `OllamaError` "Is the container running?" |
+| T-OLL-03 | HTTP error (unknown model) | `AIEngineError` (`OllamaError` until v0.7) with status and message |
+| T-OLL-04 | Error in the middle of the stream (GPU OOM) | `AIEngineError("out of memory")` |
+| T-OLL-05 | Stream cut before completion | `AIEngineError`, not a silently truncated answer |
+| T-OLL-06 | Ollama not running | `AIEngineError` "Is the container running?" |
 | T-OLL-07 | Corrupted line in the stream | Line skipped, rest of the answer kept |
+
+### Folder service alone (`tests/modules/folders/test_service.py`, v0.7)
+
+`FolderService` with an in-memory fake of its unit of work, which applies
+the staged folders at "COMMIT" and checks the UNIQUE (user, parent, name)
+constraint there, like PostgreSQL.
+
+| ID | Requirement | Expected result |
+|---|---|---|
+| T-FSRV-01 | Create: name cleaned, saved in one transaction | `Photos 🌴`, one unit of work |
+| T-FSRV-02 | Invalid name refused before any database access | `InvalidFolderNameError`, zero unit of work opened |
+| T-FSRV-03 | Duplicate name | Typed → `FolderNameTakenError`; uploaded → `Photos (2)` |
+| T-FSRV-04 | Parent owned by another user | `FolderNotFoundError("Parent folder not found.")`, nothing saved |
+| T-FSRV-05 | Depth limit | 32 levels accepted, the 33rd → `FolderTooDeepError` |
+| T-FSRV-06 | Race lost at COMMIT | Service check bypassed: the constraint answers at COMMIT, reported as `FolderNameTakenError`, still one folder |
+| T-FSRV-07 | Breadcrumb | Path root → folder; another user → `FolderNotFoundError` |
+| T-FSRV-08 | Public API used by the files module | `exists` / `count` / `list_children` answer for the caller only |
+
+### Chat service alone (`tests/modules/chat/test_service.py`, v0.7)
+
+`ChatService` with `FakeOllama` and an in-memory unit of work whose COMMIT
+can be made to fail.
+
+| ID | Requirement | Expected result |
+|---|---|---|
+| T-CSRV-01 | New conversation saved in one go | Events `conversation, thinking, content, content, done`; conversation + 2 messages; `message_id` = the stored answer |
+| T-CSRV-02 | COMMIT refused after a successful generation | Last event `error` "The answer was generated but could not be saved."; no `done`; nothing saved |
+| T-CSRV-03 | AI engine fails mid-answer | `error` event with the engine's message; nothing saved |
+| T-CSRV-04 | Bounded history, reasoning not resent | With `max_history_messages=3`: the last 2 messages + the new one, no `thinking` |
+| T-CSRV-05 | Refusals before the engine is called | Message too long → `MessageTooLongError`; someone else's conversation → `ConversationNotFoundError`; unknown model → `UnknownModelError`; the engine received nothing |
+| T-CSRV-06 | Conversations are private | List / read / delete only see the caller's; delete removes the messages |
+
+### Core (`tests/core/test_core.py`, v0.7)
+
+| ID | Requirement | Expected result |
+|---|---|---|
+| T-CORE-01 | Domain error → HTTP answer | 404 / 409 with `{"detail": message}`; 401 with `WWW-Authenticate: Bearer` |
+| T-CORE-02 | Unit of work: commit or rollback | Block ended normally → row saved; block raised (after a flush) → no row, the error goes on |
+| T-CORE-03 | UNIQUE violation translated | `UniqueViolationError`, `involves("uq_users_username")` true, another constraint false |
+| T-CORE-04 | Other database errors translated | `PersistenceError` (not unique), original SQLAlchemy error kept as `__cause__` |
 
 ## 3. Results
 
-Run on 2026-11-13 (Python 3.15.0, PostgreSQL 18, pytest 9.2):
+Run on 2026-12-07 (Python 3.15.2, PostgreSQL 18, pytest 9.2):
 
 ```
-215 passed in 5.6s
+233 passed in 5.7s
+Contracts: 9 kept, 0 broken.          (uv run lint-imports)
+No new upgrade operations detected.   (uv run alembic check, test database)
 ```
 
 (35 tests in v0.4; v0.5 adds 80: 7 multi-user, 25 private cloud, 38 file rules,
 10 storage; v0.5.1 adds 44: 28 folders, 15 folder-name rules, 1 interface cache;
 v0.6 adds 56: 35 authentication (17 of them the protected-routes table),
 21 account management and isolation. The suite is slower than in v0.5.1
-because ~40 Argon2id hashes are really computed, 64 MiB each.)
+because ~40 Argon2id hashes are really computed, 64 MiB each. v0.7 moves the
+215 tests into `tests/modules/`, `tests/adapters/` and `tests/core/` without
+changing a single assertion, and adds 18: 8 folder service, 6 chat service,
+4 core. All 215 passed unchanged on the first run after the refactor: the
+proof that the reorganisation did not change the behaviour of the API.)
 
 `ruff check .` and `ruff format --check .`: all checks passed.
 
@@ -281,7 +335,7 @@ And for the folders of v0.5.1 (2026-11-12):
 | `on_conflict = "rename"` ignored | ❌ `T-FOLD-05` |
 | `NULLS NOT DISTINCT` removed from the **migration** (database downgraded, mutated migration applied, then restored) | ❌ `T-FOLD-17` and `T-FOLD-18` |
 | Race not mapped to 409 (`IntegrityError` re-raised) | ❌ `T-FOLD-18` (500) |
-| Root condition written `folder_id = NULL` instead of `IS NULL` | ✅ survived, and rightly so: SQLAlchemy already turns `column == None` into `IS NULL`. An *equivalent mutant* (same behaviour), not a gap in the tests; the docstring of `in_folder()` was corrected accordingly |
+| Root condition written `folder_id = NULL` instead of `IS NULL` | ✅ survived, and rightly so: SQLAlchemy already turns `column == None` into `IS NULL`. An *equivalent mutant* (same behaviour), not a gap in the tests; the docstring of `in_folder()` (now `eq_or_is_null()` in `app/core/db.py`) was corrected accordingly |
 
 This exercise also revealed a real gap: before T-FOLD-17 and T-FOLD-18 were
 written, the service's own name check hid the database constraint, so no test
@@ -305,6 +359,17 @@ into the source, the three user test files run, then the source restored.
 | Sign-in does not check `is_active` | ❌ T-AUTH-03, T-ADM-06 |
 | Password change keeps the other sessions | ❌ T-AUTH-12 |
 | Session cookie without `HttpOnly` | ❌ T-AUTH-01 |
+
+And for the v0.7 refactor (2026-12-07): the new unit tests and the
+architecture contracts were checked the same way, each mutation then
+reverted.
+
+| Injected bug | Detected by |
+|---|---|
+| `ChatService` no longer catches `PersistenceError` at the final save | ❌ T-CSRV-02 |
+| `FolderService` no longer maps `UniqueViolationError` to "name taken" | ❌ T-FSRV-06 |
+| `import sqlalchemy` added to `folders/service.py` | ❌ import-linter contract 3 (`app.modules.folders.service -> sqlalchemy (l.29)`) |
+| The files service imports `app.modules.users.repository` | ❌ import-linter contract 5 (internals of another module) |
 
 ## 4. End-to-end test with the real model
 

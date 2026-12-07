@@ -23,71 +23,208 @@ only component allowed to talk to the database, to the AI engine and to the
 cloud storage folder; none of them is meant to be reached directly by client
 devices.
 
-## 2. Layered architecture
+## 2. Feature modules (modular monolith, since v0.7)
 
-| Layer | Folder | Responsibility | Must NOT |
+Nuage Libre is **one application** (one process, one database, one
+deployment) organised in **feature modules**: one folder per thing the
+application does, each containing all the layers of that feature. This is a
+*modular monolith* (or "package by feature", "vertical slices"). Until v0.6
+the code was organised by technical layer (`routers/`, `services/`,
+`repositories/` side by side), so one feature was spread over five folders,
+and nothing stopped a module from reaching into another one's internals.
+The reasons and alternatives are recorded in
+[ADR 0007](adr/0007-feature-modules.md).
+
+```
+app/
+├── main.py              composition root: assembles the modules (no logic)
+├── core/                shared technical foundation, knows no feature
+│   ├── config.py        settings from .env (pydantic-settings)
+│   ├── db.py            engine, Base, SqlUnitOfWork, PersistenceError
+│   ├── errors.py        DomainError hierarchy (status + user message)
+│   ├── error_handlers.py  the single DomainError → HTTP translation
+│   ├── text.py          invisible-character removal (names)
+│   └── security/        passwords.py (Argon2), tokens.py (JWT), csrf.py
+├── adapters/            implementations of ports talking to the outside
+│   └── ollama/client.py the AI engine (implements chat.ports.ChatModel)
+└── modules/
+    ├── users/           accounts, sign-in, roles, identity of the caller
+    ├── folders/         logical folders of the cloud
+    ├── files/           upload, list, summary, download
+    ├── chat/            streamed chat, conversations, model menu
+    └── health/          GET /api/health
+```
+
+### Inside a module
+
+Every module has the same files, so a reader who knows one knows them all
+(`folders` is the reference: the smallest complete one).
+
+| File | Layer | Responsibility | Must NOT |
 |---|---|---|---|
-| Presentation | `app/routers/`, `app/schemas.py`, `static/` | Parse and validate HTTP requests, map results/errors to HTTP status codes, serve the UI | Contain SQL or business rules |
-| Business | `app/services/` | Chat orchestration, prompt building, transaction boundaries, talking to Ollama | Know about HTTP status codes or write SQL |
-| Data access | `app/repositories/`, `app/models.py` | Every database query, ORM mapping; every file read/write on the storage disk (`file_storage.py`) | Commit transactions or contain business rules |
-| Infrastructure | `app/database.py`, `app/config.py`, `migrations/`, `db/` | Connection pool, configuration, schema versioning | — |
-| Security (cross-cutting, v0.6) | `app/auth.py`, `app/security.py`, `app/csrf.py` | Who is calling (`get_current_user`), what they may do (`require_admin`); password hashing and tokens (pure functions); refusing cross-origin writes | Contain business rules or query anything but the caller's own account |
+| `router*.py` | Presentation | Parse and validate HTTP, call the service, shape the answer | Contain SQL, business rules, or `try/except` for business errors |
+| `schemas.py` | Presentation | Pydantic DTOs: what goes in and out of the API | Be used by the service |
+| `service.py` | Business | Use cases, rules, transaction boundaries (one unit of work per step) | Import FastAPI, SQLAlchemy or httpx (checked, §2.3) |
+| `policy.py` | Business | Pure rules (name cleaning, limits): no I/O at all | Do any I/O |
+| `errors.py` | Business | Domain errors of the module (each knows its HTTP status) | Build HTTP responses |
+| `ports.py` | Business | `Protocol`s: what the service needs from the outside (repository, unit of work, engine) | Contain an implementation |
+| `repository.py` | Data access | SQL adapter of the ports: queries + `Sql<Module>UnitOfWork` | Commit, or contain business rules |
+| `models.py` | Data access | SQLAlchemy ORM classes of the module's tables | Import another module's models (foreign keys by table name) |
+| `deps.py` | Wiring | FastAPI `Depends()` providers: chooses the adapters | Contain logic |
+| `__init__.py` | Public API | The only names other modules may import | Expose internals |
 
-**Why layers?**
+### 2.1 Ports and adapters (light hexagonal architecture)
 
-- **Separation of concerns**: a change in one concern (e.g. optimising a query)
-  touches one file.
-- **Testability**: each layer can be tested in isolation, and external systems
-  (Ollama) can be replaced with fakes (see `tests/conftest.py`).
-- **Security**: validation happens once, at the boundary (presentation layer),
-  before any untrusted data reaches the business or data layers.
-- **Replaceability**: switching from Ollama to another inference engine only
-  changes `ollama_client.py`.
+A service never receives a database session or an HTTP client. It receives
+**ports**: interfaces written from its own point of view with
+`typing.Protocol` ("something that can find a folder by id"). The concrete
+classes that fulfil them are **adapters**: `SqlFolderRepository` (SQL),
+`FileStorage` (disk), `OllamaClient` (HTTP to Ollama). This is the
+*Dependency Inversion Principle* (the "D" of SOLID): business code and
+infrastructure both depend on the abstraction, and the dependency points
+**into** the business code (`app/adapters/ollama` imports
+`app/modules/chat/ports.py`, never the reverse).
 
-### Dependency injection
+Consequences:
 
-Routes receive their collaborators through FastAPI's `Depends()` (see
-`app/dependencies.py`): settings → Ollama client → chat service, settings →
-file storage → file service, and a database session per request. Nothing is
-instantiated inside route functions, which lets the tests replace any
-dependency with `app.dependency_overrides`.
+- a service is unit-tested with in-memory fakes, without PostgreSQL nor GPU
+  (`tests/modules/folders/test_service.py`, `tests/modules/chat/test_service.py`);
+- situations that are hard to provoke for real (two requests racing for a
+  name, PostgreSQL refusing a COMMIT after a successful generation) are
+  reproduced exactly;
+- replacing Ollama by another engine means writing one adapter and changing
+  one line of `app/modules/chat/deps.py`.
+
+"Light" because only what varies or must be faked is behind a port: ORM
+models are still the objects services handle and return (no separate
+domain classes mapped by hand), which would double the code for no gain at
+this size. Decision: [ADR 0008](adr/0008-ports-adapters-unit-of-work.md).
+
+### 2.2 Unit of Work: one business operation, one transaction
+
+`app/core/db.py: SqlUnitOfWork` opens a session and a transaction; each
+module subclass creates its repositories on it (`SqlFoldersUnitOfWork` →
+`uow.folders`). The service writes:
+
+```python
+async with self.uow_factory() as uow:  # BEGIN
+    parent = await uow.folders.lineage(...)
+    uow.folders.add(...)
+# block ended normally → COMMIT; block raised → ROLLBACK, the error goes on
+```
+
+SQLAlchemy errors are translated at that boundary into `PersistenceError` /
+`UniqueViolationError`, so services react to "this name is already taken"
+without importing SQLAlchemy. Units of work are deliberately **short**: a
+slow step (Argon2 hashing, streaming a 2 GB upload, waiting for the model)
+always happens *between* two units of work, never inside one, so it never
+holds one of the pooled database connections.
+
+### 2.3 Domain errors, translated once
+
+Services raise domain errors (`app/core/errors.py`): `NotFoundError` (404),
+`ConflictError` (409), `InvalidInputError` (422)... each module subclasses
+them with its own message (`FolderNameTakenError`). One FastAPI handler
+(`app/core/error_handlers.py`) turns any of them into
+`{"detail": "<message>"}` with the right status, exactly the shape the
+interface already read. The 22 `except XxxError: raise HTTPException(...)`
+blocks of the v0.6 routers are gone. Decision:
+[ADR 0009](adr/0009-domain-errors-translated-once.md).
+
+### 2.4 Rules between modules, checked automatically
+
+| Module | May use | Through |
+|---|---|---|
+| `users` | nothing (bottom module) | — |
+| `folders` | `users` | `get_current_user_id` |
+| `files` | `users`, `folders` | `FolderService.exists/count` (fits the `FolderLookup` port of files) |
+| `chat` | `users` | `get_current_user_id` |
+| `health` | `chat` | the `ChatModel` port (`get_chat_model`) |
+
+Dependencies go one way, so there is no cycle: `folders` never imports
+`files` (the cloud summary, which needs both, belongs to `files`). A module
+imports another one's public API (`__init__.py`) only, never its service
+file or repository. Tables reference each other by name in foreign keys
+(`ForeignKey("users.id")`) so no module imports another one's models.
+
+These rules are not just written here: `uv run lint-imports`
+(import-linter, contracts in `pyproject.toml`) fails if one is broken, and
+it is part of the final check of every change (an *architecture fitness
+function*, [ADR 0010](adr/0010-import-linter-contracts.md)). Nine
+contracts: core independent of modules, only `main.py` wires everything,
+services/ports/rules free of FastAPI/SQLAlchemy/httpx, adapters reached only
+from `deps.py`, public APIs only, one-way dependencies.
+
+### 2.5 Dependency injection and the composition root
+
+Each module's `deps.py` builds its service with its adapters
+(`FolderService(uow_factory=SqlFoldersUnitOfWork)`); routes receive them
+with `Depends()`, and the tests replace any of them with
+`app.dependency_overrides` (e.g. `get_chat_model` → `FakeOllama`).
+`app/main.py` is the *composition root*: the only file that knows every
+module. It includes their routers, registers the error handler and the CSRF
+middleware, and runs the startup code (`users/bootstrap.py`: initial
+administrator).
 
 The identity of the caller is injected the same way:
-`user_id = Depends(get_current_user_id)` (`app/auth.py`). Since v0.6 it reads
-and verifies the session token of the request; it was the single place that
-changed when authentication arrived (§4.11, §4.17).
+`user_id = Depends(get_current_user_id)`, the public API of the users
+module. It reads and verifies the session token, then asks
+`UserService.find_session_user` whether the account may still use it
+(§4.11, §4.17).
+
+**Why this organisation?**
+
+- **Cohesion**: everything about folders is in `app/modules/folders/`; a
+  change to a feature touches one folder.
+- **Testability**: each service is tested in isolation with fakes; the API
+  tests still cover the whole chain with the real database.
+- **Security**: validation at the boundary (schemas), ownership in every
+  query (repositories), and the rules between modules are enforced, not
+  hoped for.
+- **Growth**: RAG (v0.9) and the agent (v0.10) arrive as new modules, using
+  `files` and `chat` through their public API.
 
 ## 3. Request lifecycle: sending a chat message
 
 1. The browser sends `POST /api/chat` with `{conversation_id, message}`.
-2. **Validation** (`schemas.ChatRequest`): the message must be a non-blank
-   string; `conversation_id` must be a valid UUID or `null`. Otherwise FastAPI
-   answers **422** automatically. The router also enforces the configurable
-   maximum length (**413**).
-3. **`ChatService.prepare()`** (read-only):
+2. **Authentication** (`get_current_user_id`): token verified, account
+   re-read in a short unit of work (**401** otherwise).
+3. **Validation** (`chat/schemas.py: ChatRequest`): the message must be a
+   non-blank string; `conversation_id` must be a valid UUID or `null`.
+   Otherwise FastAPI answers **422** automatically.
+4. **`ChatService.prepare()`** (read-only):
+   - the configurable maximum length is checked (**413**,
+     `MessageTooLongError`);
    - new conversation → a UUID is generated in Python and the title is derived
      from the first line of the message;
-   - existing conversation → it is loaded (**404** if unknown) together with its
-     last *N* messages (`NUAGE_MAX_HISTORY_MESSAGES`).
-   - The prompt is built: history (final answers only, without the stored
+   - existing conversation → it is loaded in a short unit of work (**404** if
+     unknown or someone else's) together with its last *N* messages
+     (`NUAGE_MAX_HISTORY_MESSAGES`);
+   - the requested model is checked against the installed ones (**422**; the
+     engine unreachable → **503**), after the unit of work is closed;
+   - the prompt is built: history (final answers only, without the stored
      reasoning) + the new message.
-4. The router returns a `StreamingResponse`; HTTP 200 and headers are sent
+   Any of these errors is a domain error, answered by the single handler.
+5. The router returns a `StreamingResponse`; HTTP 200 and headers are sent
    immediately.
-5. **`ChatService.stream_reply()`** relays the Ollama stream, converting each
-   chunk into a typed event (`thinking` / `content`).
-6. When the model is done, **one transaction** inserts the conversation (if new),
-   the user message and the assistant answer, then a `done` event is sent with
-   the generation statistics.
+6. **`ChatService.stream_reply()`** relays the stream of the AI engine (the
+   `ChatModel` port), converting each chunk into a typed event (`thinking` /
+   `content`).
+7. When the model is done, **one unit of work** inserts the conversation (if
+   new), the user message and the assistant answer (ids generated in
+   Python), then a `done` event is sent with the generation statistics.
 
 ### Uploading a file (summary)
 
 1. The browser sends `POST /api/files` with the **raw bytes** as the body,
    `Content-Type: application/octet-stream` and the name in `X-File-Name`.
 2. The router checks the protocol (415 / 411 / 422); the service checks the
-   rules (name, size limit 413, free space 507) **before reading the body**.
+   rules (name, size limit 413, free space 507, destination folder 404,
+   asked to the folders module) **before reading the body**.
 3. `FileStorage` streams the body to `<root>/<user_id>/.<file_id>.part`,
    `fsync`s it, renames it atomically to `<file_id>`.
-4. Only then is the `files` row inserted; if that fails, the bytes are deleted.
+4. Only then is the `files` row inserted (one short unit of work); if that
+   fails, the bytes are deleted.
 
 Full life cycle, failure table and diagrams: [CLOUD_STORAGE.md](CLOUD_STORAGE.md) §3.
 
@@ -117,11 +254,13 @@ reasoning from answer from errors, which the first version (raw text) could not.
 ### 4.3 One atomic transaction at the end of generation
 
 The question and its answer are saved together, after generation, in a single
-transaction (`async with session.begin()`).
+transaction (one unit of work, `async with self.uow_factory() as uow`, §2.2).
 
 - If Ollama fails (down, out of memory, timeout) → nothing is written. The
   database never contains a question without an answer.
-- If the database write fails → automatic rollback, no partial exchange.
+- If the database write fails → automatic rollback, no partial exchange
+  (checked without a database by T-CSRV-02, with a unit of work whose
+  COMMIT fails on purpose).
 
 Trade-off accepted: if the user closes the tab mid-answer, the exchange is lost.
 
@@ -330,14 +469,14 @@ makes no request outside the machine. An automated test enforces it
 ### 4.11 Multi-user foundation: the "Ghost User" (v0.5)
 
 *Historical design, completed by authentication in v0.6 (§4.17): the seam
-worked as planned, only `app/auth.py` changed among the layers that read or
+worked as planned, only `app/auth.py` (now `app/modules/users/current_user.py`) changed among the layers that read or
 write user data.*
 
 Authentication came in v0.6, but the data model was multi-user **from v0.5**: a
 minimal `users` table, `conversations.user_id` and `files.user_id` as NOT NULL
 foreign keys, and every repository query filtered by `user_id`. Until login
 exists, that id is always the **Ghost User**, a real row seeded by migration
-`c3e9a1d4b7f2` with a hard-coded UUID (`GHOST_USER_ID` in `app/auth.py`).
+`c3e9a1d4b7f2` with a hard-coded UUID (`GHOST_USER_ID`, now in `app/modules/users/current_user.py`).
 
 The caller's identity comes from one FastAPI dependency,
 `get_current_user_id()` (the *seam*). In v0.6 only its body changes (verify a
@@ -358,8 +497,9 @@ confirms that an id exists. Details and alternatives considered:
   memory, and the size limit is checked before reading.
 - **Disk first, database last**, with a compensating delete if the `INSERT`
   fails: a row never points to missing bytes.
-- **Two storage technologies, two data-access classes**: `FileRepository` (SQL)
-  and `FileStorage` (disk), coordinated by `FileService`.
+- **Two storage technologies, two adapters**: `SqlFileRepository` (SQL,
+  through the files unit of work) and `FileStorage` (disk, the `FileStore`
+  port), coordinated by `FileService`.
 - **Folders are logical** (v0.5.1): a `folders` table (adjacency list,
   `parent_id`), never directories on disk. Composite foreign keys keep every
   tree within one user; `UNIQUE … NULLS NOT DISTINCT` forbids duplicate names,
@@ -464,7 +604,7 @@ first risk of the OWASP Top 10 2021).
     │                               │ get_current_user: verify signature, exp  │
     │                               │   SELECT user WHERE id = sub ───────────▶│
     │                               │   active? token_version == ver?          │
-    │                               │ route → repository                       │
+    │                               │ route → service → repository             │
     │                               │   … WHERE user_id = <caller> ───────────▶│
     │◀── 200 [only the caller's]    │                                          │
 ```
@@ -528,7 +668,7 @@ exist (CWE-208, test T-AUTH-04). Password policy (NIST SP 800-63B, ANSSI):
 triggered by another page. Three layers: `SameSite=Lax` (other sites cannot
 send it with a POST); a JSON or raw-bytes API that another page cannot call
 without a CORS preflight, never granted; and an `Origin` check
-(`app/csrf.py`) refusing any unsafe method coming from another origin. The
+(`app/core/security/csrf.py`) refusing any unsafe method coming from another origin. The
 last one covers what SameSite cannot: every **port** of the same machine is
 the *same site*, so another web service of the Bazzite server would otherwise
 get the cookie attached (test T-AUTH-15).
@@ -566,21 +706,21 @@ source code anyway).
 |---|---|---|---|
 | 1 | Injection – SQL | SQLAlchemy expressions → always parameterised statements; no string concatenation | `repositories/`, test `T-SEC-01` |
 | 2 | Injection – XSS | Markdown answers (including KaTeX output) sanitised by DOMPurify before `innerHTML`; KaTeX `trust: false`; all other text via `textContent` | `static/js/app.js` (`renderMarkdown`), T-SEC-03, T-SEC-05 |
-| 2b | Untrusted parameter (model name) | Allow-list of installed chat models, 422 otherwise | `model_catalog.py`, T-SEC-02 |
+| 2b | Untrusted parameter (model name) | Allow-list of installed chat models, 422 otherwise | `chat/catalog.py`, T-SEC-02 |
 | 2c | Software supply chain | Front-end libraries and fonts vendored, pinned, checksummed; no CDN (enforced by a test) | `static/vendor/`, `static/fonts/`, T-SEC-04 |
-| 3 | Broken access control (A01) | ✅ Defence in depth, see below: authentication on every data route (401), RBAC for account management (403), every query scoped by `user_id` with 404 for someone else's resource (IDOR), composite foreign keys keeping folder trees within one user even for direct SQL, one disk folder per user | `auth.py`, `routers/users.py`, `repositories/`, T-AUTH-06, T-ADM-05, T-SEC-14, T-SEC-20/21/22, T-USER-03/04, T-FOLD-09, T-SEC-11 |
-| 3f | Identification and authentication failures (A07) | Argon2id hashes (salted, memory-hard); same message and same duration for every failed sign-in; length-based password policy; HS256 only, all claims required, 12 h expiry; immediate revocation (deactivation, `token_version`) | `security.py`, `user_service.py`, T-AUTH-03/04/08/09/12/13, T-ADM-06/08 |
-| 3b | Path traversal (file download) | Paths built only from server UUIDs; typed `uuid` route parameter; ownership filter; `CHECK` constraint on `files.file_path`; containment check after `resolve()` (symlinks included) | `file_storage.py`, T-SEC-07/08, [CLOUD_STORAGE.md](CLOUD_STORAGE.md) §4.2 |
-| 3c | Stored XSS through uploaded files | Inline display only for script-free types; text shown as `text/plain`; `nosniff`; `CSP: sandbox`; HTML/SVG always downloaded | `file_policy.py`, T-SEC-06 |
-| 3d | CSRF (cross-site requests carrying the session cookie) | `SameSite=Lax` cookie; `Origin` check on every unsafe method (refuses other sites **and** other ports of the same machine); upload requires a custom header and `application/octet-stream` → CORS preflight, never granted; multipart refused (415); JSON-only bodies (a `text/plain` body is refused, 422); `Cross-Origin-Resource-Policy: same-origin` on downloads | `csrf.py`, `routers/files.py`, `routers/folders.py`, T-AUTH-15, T-FILE-07, T-SEC-13 |
-| 3e | Unbounded recursion | Folder depth limited to 32; the recursive path query is bounded, even on a cycle made by hand | `folder_repository.py`, T-FOLD-07, T-SEC-12 |
+| 3 | Broken access control (A01) | ✅ Defence in depth, see below: authentication on every data route (401), RBAC for account management (403), every query scoped by `user_id` with 404 for someone else's resource (IDOR), composite foreign keys keeping folder trees within one user even for direct SQL, one disk folder per user | `users/current_user.py`, `users/router_admin.py`, `*/repository.py`, T-AUTH-06, T-ADM-05, T-SEC-14, T-SEC-20/21/22, T-USER-03/04, T-FOLD-09, T-SEC-11 |
+| 3f | Identification and authentication failures (A07) | Argon2id hashes (salted, memory-hard); same message and same duration for every failed sign-in; length-based password policy; HS256 only, all claims required, 12 h expiry; immediate revocation (deactivation, `token_version`) | `core/security/`, `users/service.py`, T-AUTH-03/04/08/09/12/13, T-ADM-06/08 |
+| 3b | Path traversal (file download) | Paths built only from server UUIDs; typed `uuid` route parameter; ownership filter; `CHECK` constraint on `files.file_path`; containment check after `resolve()` (symlinks included) | `files/storage.py`, T-SEC-07/08, [CLOUD_STORAGE.md](CLOUD_STORAGE.md) §4.2 |
+| 3c | Stored XSS through uploaded files | Inline display only for script-free types; text shown as `text/plain`; `nosniff`; `CSP: sandbox`; HTML/SVG always downloaded | `files/policy.py`, T-SEC-06 |
+| 3d | CSRF (cross-site requests carrying the session cookie) | `SameSite=Lax` cookie; `Origin` check on every unsafe method (refuses other sites **and** other ports of the same machine); upload requires a custom header and `application/octet-stream` → CORS preflight, never granted; multipart refused (415); JSON-only bodies (a `text/plain` body is refused, 422); `Cross-Origin-Resource-Policy: same-origin` on downloads | `core/security/csrf.py`, `files/router.py`, `folders/router.py`, T-AUTH-15, T-FILE-07, T-SEC-13 |
+| 3e | Unbounded recursion | Folder depth limited to 32; the recursive path query is bounded, even on a cycle made by hand | `folders/repository.py`, T-FOLD-07, T-SEC-12 |
 | 4 | Security misconfiguration | DB port bound to localhost; restricted DB role; secrets outside Git | `compose.yaml`, `db/init/` |
-| 5 | Cryptographic failures / secrets (A02) | Random passwords and the JWT signing key (`NUAGE_SECRET_KEY`, no default, ≥ 32 characters) in `.env` (`chmod 600`, git-ignored); `SecretStr` keeps them out of logs; the tests sign with their own random key | `.env.example`, `config.py` |
-| 6 | Insecure design – data integrity | FK, CHECK constraint, atomic transactions | `models.py`, `chat_service.py` |
-| 7 | Information disclosure | Generic error messages to clients, details only in logs | `chat_service.py` |
-| 8 | Resource exhaustion (LLM10 *Unbounded Consumption*) | Max message length, bounded history, `limit` validated, fixed context size; uploads: size limit checked before reading (413), `Content-Length` required (411), free-disk reserve (507), streaming in constant memory | `config.py`, routers, `file_service.py` |
+| 5 | Cryptographic failures / secrets (A02) | Random passwords and the JWT signing key (`NUAGE_SECRET_KEY`, no default, ≥ 32 characters) in `.env` (`chmod 600`, git-ignored); `SecretStr` keeps them out of logs; the tests sign with their own random key | `.env.example`, `core/config.py` |
+| 6 | Insecure design – data integrity | FK, CHECK constraint, atomic transactions | `*/models.py`, `chat/service.py`, T-CSRV-02 |
+| 7 | Information disclosure | Generic error messages to clients, details only in logs; domain error messages written for users, SQL errors translated before reaching a service | `chat/service.py`, `core/db.py`, T-CORE-04 |
+| 8 | Resource exhaustion (LLM10 *Unbounded Consumption*) | Max message length, bounded history, `limit` validated, fixed context size; uploads: size limit checked before reading (413), `Content-Length` required (411), free-disk reserve (507), streaming in constant memory | `core/config.py`, `chat/service.py`, `files/router.py`, `files/service.py` |
 | 8b | Header injection / spoofed file names | Names cleaned: control characters (CR/LF), bidirectional overrides (RTLO), path parts removed; NFC | `file_policy.clean_filename`, T-POL-01 |
-| 9 | Prompt injection (LLM01) | Not exploitable yet (files are stored, not read by the model; no tools). Will be addressed with RAG: documents treated as untrusted data, no tool execution from document content | Roadmap v0.7 |
+| 9 | Prompt injection (LLM01) | Not exploitable yet (files are stored, not read by the model; no tools). Will be addressed with RAG: documents treated as untrusted data, no tool execution from document content | Roadmap v0.9 |
 
 ### 5.1 Broken access control: defence in depth
 

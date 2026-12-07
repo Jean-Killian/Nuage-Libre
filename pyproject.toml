@@ -19,7 +19,7 @@
 
 [project]
 name = "nuage-libre"
-version = "0.6.1"
+version = "0.7.0"
 description = "Self-hosted private cloud and AI chat backed by local LLMs."
 requires-python = ">=3.12"
 # Runtime dependencies: direct dependencies only, uv resolves the rest.
@@ -43,6 +43,7 @@ dev = [
     "python-dotenv>=1.2.4",          # tests read the test database URLs from .env
     "ruff>=0.17.4",                  # linter + formatter
     "podman-compose>=1.6.0",         # runs compose.yaml with Podman
+    "import-linter>=2.17",           # checks the architecture rules below (uv run lint-imports)
 ]
 
 [tool.pytest.ini_options]
@@ -70,3 +71,112 @@ ignore = ["B008"]  # FastAPI's Depends() in default arguments is the intended pa
 # S105/S106: the tests create throw-away accounts with literal passwords
 # ("correct horse battery staple") in a throw-away database: not secrets.
 "tests/*" = ["S101", "ASYNC240", "S105", "S106"]
+
+# --- Architecture rules (import-linter, v0.7) -------------------------------------
+# "uv run lint-imports" reads the imports of every file and fails if one of
+# the contracts below is broken: the architecture of docs/ARCHITECTURE.md is
+# CHECKED, not just described (an "architecture fitness function", ADR 0010).
+# "allow_indirect_imports": only direct imports are checked. Without it, a
+# service would break rule 3 just by using an ORM model (which is built on
+# SQLAlchemy); the rule is "no direct use", not "never loaded".
+[tool.importlinter]
+root_packages = ["app"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "1. The core depends on no module, adapter, nor on the composition root"
+type = "forbidden"
+source_modules = ["app.core"]
+forbidden_modules = ["app.modules", "app.adapters", "app.main"]
+
+[[tool.importlinter.contracts]]
+name = "2. Only the composition root (app.main) knows the whole application"
+type = "forbidden"
+source_modules = ["app.core", "app.modules", "app.adapters"]
+forbidden_modules = ["app.main"]
+
+[[tool.importlinter.contracts]]
+name = "3. Business code (services, ports, rules, errors) uses no web, HTTP nor SQL library"
+type = "forbidden"
+source_modules = [
+    "app.modules.*.service",
+    "app.modules.*.ports",
+    "app.modules.*.policy",
+    "app.modules.*.errors",
+    "app.modules.chat.catalog",
+    "app.core.errors",
+]
+forbidden_modules = ["fastapi", "starlette", "httpx", "sqlalchemy"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "4. Modules reach an adapter only through their deps.py"
+type = "forbidden"
+source_modules = ["app.modules"]
+forbidden_modules = ["app.adapters"]
+ignore_imports = ["app.modules.chat.deps -> app.adapters.ollama"]
+
+[[tool.importlinter.contracts]]
+name = "5. Other modules use only the public API of the users module (its __init__)"
+type = "forbidden"
+source_modules = ["app.modules.chat", "app.modules.files", "app.modules.folders", "app.modules.health"]
+forbidden_modules = [
+    "app.modules.users.bootstrap",
+    "app.modules.users.current_user",
+    "app.modules.users.deps",
+    "app.modules.users.errors",
+    "app.modules.users.models",
+    "app.modules.users.policy",
+    "app.modules.users.ports",
+    "app.modules.users.repository",
+    "app.modules.users.router_admin",
+    "app.modules.users.router_auth",
+    "app.modules.users.schemas",
+    "app.modules.users.service",
+]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "6. Other modules use only the public API of the folders module (its __init__)"
+type = "forbidden"
+source_modules = ["app.modules.chat", "app.modules.files", "app.modules.health", "app.modules.users"]
+forbidden_modules = [
+    "app.modules.folders.deps",
+    "app.modules.folders.errors",
+    "app.modules.folders.models",
+    "app.modules.folders.policy",
+    "app.modules.folders.ports",
+    "app.modules.folders.repository",
+    "app.modules.folders.router",
+    "app.modules.folders.schemas",
+    "app.modules.folders.service",
+]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "7. The health module uses only the AI engine port of the chat module"
+type = "forbidden"
+source_modules = ["app.modules.health"]
+forbidden_modules = [
+    "app.modules.chat.catalog",
+    "app.modules.chat.models",
+    "app.modules.chat.repository",
+    "app.modules.chat.router_chat",
+    "app.modules.chat.router_conversations",
+    "app.modules.chat.router_models",
+    "app.modules.chat.schemas",
+    "app.modules.chat.service",
+]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "8. Dependencies between modules go one way (no cycle): nobody uses files, chat or health"
+type = "forbidden"
+source_modules = ["app.modules.users", "app.modules.folders"]
+forbidden_modules = ["app.modules.files", "app.modules.chat", "app.modules.health"]
+
+[[tool.importlinter.contracts]]
+name = "9. Users is the bottom module: it uses no other module"
+type = "forbidden"
+source_modules = ["app.modules.users"]
+forbidden_modules = ["app.modules.folders"]

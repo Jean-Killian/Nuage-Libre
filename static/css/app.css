@@ -1001,7 +1001,7 @@ body.is-generating .brand-mascot {
 }
 
 /* RAG switch (role="switch"): a small track with a knob, lit with the brand
-   gradient when on. Preparation for v0.7: the choice is remembered, and the
+   gradient when on. Preparation for v0.9 (RAG): the choice is remembered, and the
    status line above the composer says honestly what it does today. */
 .rag-toggle {
   margin-left: auto;

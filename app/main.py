@@ -1,9 +1,12 @@
-"""Application entry point.
+"""Application entry point: the COMPOSITION ROOT.
 
-Builds the FastAPI application: registers the routers (one per feature)
-and serves the static web interface. Start it with:
+This file assembles the application and contains no business logic: it
+registers the routers of every module (``app/modules/*``), the single
+handler of domain errors (``app/core/error_handlers.py``), the CSRF
+middleware, the startup / shutdown code, and serves the static web
+interface. It is the only file that knows every module. Start it with:
 
-    uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+    uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 
 Interactive API documentation is generated automatically at /docs.
 """
@@ -16,12 +19,16 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.auth import GHOST_USER_ID
-from app.config import get_settings
-from app.csrf import SameOriginMiddleware
-from app.database import SessionLocal, engine
-from app.routers import auth, chat, conversations, files, folders, health, models, users
-from app.services.user_service import UserService
+from app.core.config import get_settings
+from app.core.db import dispose_engine
+from app.core.error_handlers import register_error_handlers
+from app.core.security.csrf import SameOriginMiddleware
+from app.modules.chat import router_chat, router_conversations, router_models
+from app.modules.files import router as files_router
+from app.modules.folders import router as folders_router
+from app.modules.health import router as health_router
+from app.modules.users import bootstrap, router_admin, router_auth
+from app.modules.users.deps import get_user_service
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -48,70 +55,46 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger("app.main")
 
 
-async def ensure_initial_admin() -> None:
-    """Make sure an administrator can sign in (see UserService.ensure_initial_admin).
-
-    Raises InitialAdminError, which stops the server with a clear message,
-    if nobody could sign in and .env does not say who the administrator is:
-    a server nobody can use is better stopped than silently running.
-    """
-    settings = get_settings()
-    password = settings.admin_password.get_secret_value() if settings.admin_password else None
-    async with SessionLocal() as session:
-        outcome = await UserService().ensure_initial_admin(
-            session,
-            seed_user_id=GHOST_USER_ID,
-            username=settings.admin_username,
-            display_name=settings.admin_display_name or settings.admin_username,
-            password=password,
-        )
-    if outcome == "claimed":
-        logger.warning(
-            "Initial administrator %r created from the v0.5 account: it owns all the existing data. "
-            "Sign in, then remove NUAGE_ADMIN_PASSWORD from .env.",
-            settings.admin_username,
-        )
-    elif outcome == "created":
-        logger.warning(
-            "Initial administrator %r created. Sign in, then remove NUAGE_ADMIN_PASSWORD from .env.",
-            settings.admin_username,
-        )
-
-
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Code run once at startup (before ``yield``) and once at shutdown (after).
 
-    At startup: create the initial administrator if needed. On shutdown we
-    close every pooled database connection cleanly, so PostgreSQL does not
-    keep orphan sessions open.
+    At startup: create the initial administrator if needed (users module,
+    ``bootstrap.py``). On shutdown we close every pooled database connection
+    cleanly, so PostgreSQL does not keep orphan sessions open.
     """
-    await ensure_initial_admin()
+    await bootstrap.ensure_initial_admin(get_settings(), get_user_service())
     yield
-    await engine.dispose()
+    await dispose_engine()
 
 
 app = FastAPI(
     title="Nuage Libre API",
     description="Self-hosted private cloud and AI chat backed by a local Ollama engine.",
-    version="0.6.1",
+    version="0.7.0",
     lifespan=lifespan,
 )
 
-# Refuse cross-origin POST / PATCH / DELETE before any route runs (app/csrf.py).
+# Refuse cross-origin POST / PATCH / DELETE before any route runs
+# (app/core/security/csrf.py).
 app.add_middleware(SameOriginMiddleware)
+
+# Every DomainError raised by a service becomes its HTTP answer here, once
+# (app/core/error_handlers.py): the routers have no try/except for business errors.
+register_error_handlers(app)
 
 # Public routes: health (status dot, container healthcheck) and the
 # authentication routes themselves. Every other /api route requires a
-# signed-in user (app/auth.py), and /api/users an administrator.
-app.include_router(health.router)
-app.include_router(auth.router)
-app.include_router(users.router)
-app.include_router(chat.router)
-app.include_router(conversations.router)
-app.include_router(models.router)
-app.include_router(files.router)
-app.include_router(folders.router)
+# signed-in user (app/modules/users/current_user.py), and /api/users an
+# administrator.
+app.include_router(health_router.router)
+app.include_router(router_auth.router)
+app.include_router(router_admin.router)
+app.include_router(router_chat.router)
+app.include_router(router_conversations.router)
+app.include_router(router_models.router)
+app.include_router(files_router.router)
+app.include_router(folders_router.router)
 
 # Static assets (JS/CSS/images) under /static, and the single-page UI at "/".
 app.mount("/static", RevalidatedStaticFiles(directory=STATIC_DIR), name="static")

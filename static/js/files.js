@@ -10,7 +10,7 @@
  *     (POST /api/files?folder_id=...);
  *   - offer "View" / "Download" links (GET /api/files/{id}/download).
  *
- * Upload protocol (see app/routers/files.py for the reasons): the body of
+ * Upload protocol (see app/modules/files/router.py for the reasons): the body of
  * the request IS the file, not a multipart form.
  *
  *     POST /api/files?folder_id=<destination, absent = root>
@@ -345,7 +345,7 @@
   }
 
   /**
-   * "Add to AI memory" (RAG preparation). Inactive until v0.7, where it will
+   * "Add to AI memory" (RAG preparation). Inactive until v0.9, where it will
    * extract the text, embed it into pgvector and set is_vectorized = true.
    * aria-disabled instead of disabled: the button stays focusable, so it can
    * be discovered with the keyboard, and a click explains why nothing happens.
@@ -362,7 +362,7 @@
     text.textContent = 'Add to AI memory';
     button.append(cloneTemplate('icon-memory'), text);
     button.addEventListener('click', () => {
-      showNotice('"Add to AI memory" arrives with RAG (v0.7). For now, uploading only stores your files.');
+      showNotice('"Add to AI memory" arrives with RAG (v0.9). For now, uploading only stores your files.');
     });
     return button;
   }

@@ -4,7 +4,7 @@
  * Where is the session token? In an HttpOnly cookie set by the server
  * (POST /api/auth/login). This script NEVER sees the token: JavaScript
  * cannot read an HttpOnly cookie, which is the point (an XSS flaw could not
- * steal the session, see app/routers/auth.py). The browser attaches the
+ * steal the session, see app/modules/users/router_auth.py). The browser attaches the
  * cookie to every request by itself, including the download links and the
  * file previews of js/files.js. So this script only:
  *
@@ -267,7 +267,7 @@
   const passwordError = $('password-error');
   const passwordDone = $('password-done');
   const passwordSubmit = $('password-submit');
-  const MIN_PASSWORD_LENGTH = 12; // same rule as app/services/account_policy.py
+  const MIN_PASSWORD_LENGTH = 12; // same rule as app/modules/users/policy.py
 
   function setPasswordError(message, field = null) {
     passwordError.textContent = message;

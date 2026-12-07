@@ -737,10 +737,10 @@
 
   // ------------------------------------------------------------------ RAG
   /*
-   * "Use my documents as context" switch: preparation for v0.7.
+   * "Use my documents as context" switch: preparation for v0.9 (RAG).
    * Today it only records the user's choice and says honestly, in the
    * status line above the composer, that answers do not use documents yet.
-   * In v0.7 the chat request will carry it, and the server will search the
+   * In v0.9 the chat request will carry it, and the server will search the
    * embeddings of the files marked is_vectorized (pgvector) to add the most
    * relevant passages to the prompt.
    */
@@ -757,7 +757,7 @@
       return;
     }
     ragStatus.textContent = documentsInMemory
-      ? `RAG on · ${documentsInMemory} document${documentsInMemory > 1 ? 's' : ''} in the AI memory, used by answers from v0.7`
+      ? `RAG on · ${documentsInMemory} document${documentsInMemory > 1 ? 's' : ''} in the AI memory, used by answers from v0.9`
       : 'RAG on · no document in the AI memory yet: answers use the model\'s own knowledge only';
     ragStatus.hidden = false;
   }

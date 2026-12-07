@@ -125,7 +125,8 @@ identity into it:
 2. Migration `c3e9a1d4b7f2` inserts one row, the **Ghost User**, with a
    hard-coded UUID: `a644871e-8417-4565-91f6-0813f368ff3c` (username `ghost`).
    Existing conversations are given to it by the same migration (backfill).
-3. The same UUID is the constant `GHOST_USER_ID` in `app/auth.py`.
+3. The same UUID is the constant `GHOST_USER_ID` in
+   `app/modules/users/current_user.py` (`app/auth.py` until v0.7).
 4. **One single function decides who the caller is**: the FastAPI dependency
    `get_current_user_id()`. Today it returns `GHOST_USER_ID`. Every route
    declares `user_id: uuid.UUID = Depends(get_current_user_id)` and passes it
@@ -156,7 +157,7 @@ T-USER-04).
 
 | Decision | Reason |
 |---|---|
-| The UUID is copied into the migration, not imported from `app/auth.py` | A migration must replay identically forever (fresh install, restore). Application code keeps changing. Test T-USER-01 checks that both copies are still equal. |
+| The UUID is copied into the migration, not imported from the application code | A migration must replay identically forever (fresh install, restore). Application code keeps changing. Test T-USER-01 checks that both copies are still equal. |
 | `user_id` has **no default value** | "Fail closed": code that forgets to say who owns a row gets an error (`NOT NULL` violation, test T-USER-05) instead of silently giving the data to someone. |
 | Another user's resource answers **404, not 403** | 403 would confirm that the id exists. With 404, an id of someone else is indistinguishable from a random one (IDOR protection). |
 | `get_current_user_id` is `async def` | FastAPI runs plain `def` dependencies in a thread pool: a useless thread hop on every request. |
@@ -181,7 +182,7 @@ sequenceDiagram
     autonumber
     participant U as User
     participant B as Browser (js/files.js)
-    participant R as Router (routers/files.py)
+    participant R as Router (files/router.py)
     participant S as FileService
     participant D as FileStorage (disk)
     participant DB as PostgreSQL
@@ -194,12 +195,13 @@ sequenceDiagram
     S->>S: clean_filename() → 422 if empty
     S->>S: N > NUAGE_MAX_UPLOAD_BYTES → 413 (body never read)
     S->>D: free_bytes() → 507 if N + reserve does not fit
+    S->>DB: FolderService.exists(user, folder) → 404 (short unit of work)
     S->>D: save("{user_id}/{file_id}", chunks ≤ limit)
     D->>D: write ".{file_id}.part" (mode 600) chunk by chunk
     D->>D: fsync(file) → rename to "{file_id}" (atomic) → fsync(folder)
     D-->>S: bytes written
     S->>S: bytes ≠ N → delete, 400 (truncated upload)
-    S->>DB: one transaction: INSERT INTO files, then COMMIT
+    S->>DB: one unit of work: INSERT INTO files, then COMMIT
     alt INSERT fails
         S->>D: delete the bytes (compensation) → 500 generic message
     end
@@ -215,22 +217,26 @@ sequenceDiagram
    the page never loads it into memory. The name travels in the
    `X-File-Name` header, percent-encoded (`encodeURIComponent`), because HTTP
    headers are ASCII-only.
-2. **Router** (`app/routers/files.py`). Only protocol checks, before reading
-   a single byte of the body: media type (415), presence of
+2. **Router** (`app/modules/files/router.py`). Only protocol checks, before
+   reading a single byte of the body: media type (415), presence of
    `Content-Length` (411), decoding of the name (422).
-3. **Service** (`app/services/file_service.py`). Business rules, still
+3. **Service** (`app/modules/files/service.py`). Business rules, still
    before reading the body: the name is cleaned, the announced size is
    compared to the limit (413) and to the free disk space minus a reserve
-   (507). A refused upload costs no bandwidth, no disk write, no SQL.
-4. **Storage** (`app/repositories/file_storage.py`). The body is streamed
+   (507), and the destination folder must exist and belong to the caller
+   (404, asked to the folders module through its public `FolderService`).
+   A refused upload costs no bandwidth and no disk write. Each refusal is
+   a domain error (`app/modules/files/errors.py`) carrying its own status,
+   answered by the single handler of `app/core/error_handlers.py`.
+4. **Storage** (`app/modules/files/storage.py`, the `FileStore` port). The body is streamed
    to `<root>/<user_id>/.<file_id>.part`, created with mode `600` and
    `O_EXCL`. Chunks are grouped into 1 MiB writes executed in a worker
    thread, so the event loop (which also serves the chat streams) is never
    blocked. The size limit is enforced **again** while streaming (defence in
    depth). Then: `fsync` (bytes physically on disk), atomic `rename` to the
    final name, `fsync` of the folder (the rename itself survives a crash).
-5. **Database**. Only now is the row inserted, in its own short
-   transaction. If it fails, the bytes are deleted again (compensating
+5. **Database**. Only now is the row inserted, in its own short unit of
+   work (`SqlFilesUnitOfWork`). If it fails, the bytes are deleted again (compensating
    action) and the client gets a generic message; details go to the logs.
 6. **Response**. `201 Created`, a `Location` header pointing to the new
    file, and the public representation (`FileOut`) which omits `file_path`
@@ -302,8 +308,8 @@ layers; **any single one** is enough to stop the classic attack.
 | # | Layer | Mechanism | Where | Test |
 |---|---|---|---|---|
 | 1 | **No user input in paths** | The path on disk is built only from two server-generated UUIDs: `<user_id>/<file_id>`. The user's file name is never part of it. | `FileStorage.relative_path_for()`, `FileService.upload()` | T-FILE-01, T-FILE-04 |
-| 2 | **Typed identifiers** | The route parameter is a `uuid.UUID`: `..%2F..%2Fetc%2Fpasswd` or `1 OR 1=1` is rejected (422 / 404) before our code runs. | `routers/files.py` | T-FILE-19 |
-| 3 | **Ownership filter** | The file must belong to the caller (`WHERE id = ? AND user_id = ?`). | `FileRepository.get_for_user()` | T-USER-04 |
+| 2 | **Typed identifiers** | The route parameter is a `uuid.UUID`: `..%2F..%2Fetc%2Fpasswd` or `1 OR 1=1` is rejected (422 / 404) before our code runs. | `files/router.py` | T-FILE-19 |
+| 3 | **Ownership filter** | The file must belong to the caller (`WHERE id = ? AND user_id = ?`). | `SqlFileRepository.get_for_user()` | T-USER-04 |
 | 4 | **Database constraint** | `ck_files_path_relative`: no absolute path, no `..`, even through direct SQL. | migration `d8f2b6e1a5c4` | T-SEC-07 |
 | 5 | **Containment check** | `(root / path).resolve()` must stay inside `root.resolve()`. `resolve()` normalises `..` and follows symbolic links, so `/etc/passwd`, `../../x` and a symlink planted in the folder are all refused. | `FileStorage.resolve()` | T-STO-01, T-STO-02, T-SEC-08 |
 
@@ -455,7 +461,7 @@ derived from the extension (`mimetypes`, Python standard library), so it is
 predictable and consistent. Security does not rely on it anyway: whatever
 the type, the inline allow-list, `nosniff` and the sandbox decide what the
 browser may do. Inspecting the content ("magic bytes") would need an extra
-native library (libmagic) and is left for the RAG text extraction (v0.7).
+native library (libmagic) and is left for the RAG text extraction (v0.9).
 
 ### 5.6 Where the files live
 
@@ -538,14 +544,14 @@ passages are added to the prompt.
 the AI memory will be a separate, explicit action, because embedding costs
 GPU time (eco-design) and because the user decides what the AI may read.
 
-| Element | v0.5 (now) | v0.7 (planned) |
+| Element | v0.5 (now) | v0.9 (planned) |
 |---|---|---|
 | `files.is_vectorized` | Always `false` | Set to `true` once the file's chunks are embedded |
 | "Add to AI memory" button | Visible, `aria-disabled`, explains itself | Calls `POST /api/files/{id}/vectorize`: extract text → split into chunks → embed with `nomic-embed-text` (Ollama) → store in a `document_chunks` table (`VECTOR(768)`, HNSW index, pgvector) |
 | "RAG context" switch | Remembered; status line says honestly that answers do not use documents yet | Sent with each chat message; the server retrieves the closest chunks of the user's vectorized files and cites them |
 | File badge | "Cloud only" | "In AI memory" |
 
-Security note for v0.7: document content is untrusted. Retrieved passages
+Security note for v0.9: document content is untrusted. Retrieved passages
 will be treated as *data* in the prompt (prompt injection, OWASP LLM01), and
 the model has no tools to act on.
 
@@ -666,7 +672,7 @@ classic models of a tree in SQL were considered:
 | Closure table (all ancestor pairs) | Join | Join | Delete and insert many pairs | Powerful but heavy for a personal cloud |
 
 The only recursive need is the breadcrumb ("All files / Courses / 2026"):
-`FolderRepository.lineage()` answers it in **one** query instead of one per
+`SqlFolderRepository.lineage()` answers it in **one** query instead of one per
 level.
 
 ### 11.3 Integrity guaranteed by PostgreSQL

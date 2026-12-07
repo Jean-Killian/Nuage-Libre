@@ -610,7 +610,7 @@
   transform: translateY(-1px);
 }
 
-/* "Add to AI memory": visible but not available yet (v0.7). aria-disabled
+/* "Add to AI memory": visible but not available yet (RAG, v0.9). aria-disabled
    (not the disabled attribute) keeps it focusable, so keyboard and screen
    reader users can discover it and hear why it is unavailable. */
 .file-action[aria-disabled="true"] {

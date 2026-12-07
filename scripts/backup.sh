@@ -40,7 +40,7 @@ STAMP="$(date +%Y-%m-%d_%H%M%S)"
 TARGET="$BACKUP_ROOT/$STAMP"
 
 # The storage folder is read from the application's own settings
-# (app/config.py): one source of truth, the same value the server uses.
+# (app/core/config.py): one source of truth, the same value the server uses.
 STORAGE_DIR="$(uv run --quiet python -c 'from app.config import get_settings; print(get_settings().storage_dir)')"
 
 # umask 077: everything created below is readable by the owner only. The

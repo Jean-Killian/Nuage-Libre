@@ -176,7 +176,7 @@ CREATE TABLE users (
     CONSTRAINT ck_users_display_name_not_empty CHECK (display_name <> ''),
     CONSTRAINT ck_users_password_hash_not_empty CHECK (password_hash <> '')
 );
--- Seeded by migration c3e9a1d4b7f2: the Ghost User (see app/auth.py), locked
+-- Seeded by migration c3e9a1d4b7f2: the Ghost User (see app/modules/users/current_user.py), locked
 -- and made administrator by a1f4c2e9b7d3, then claimed at startup by the
 -- initial administrator of .env (same id: it keeps all the existing data).
 INSERT INTO users (id, username) VALUES ('a644871e-8417-4565-91f6-0813f368ff3c', 'ghost');
@@ -261,7 +261,7 @@ CREATE INDEX ix_files_user_id_folder_id_created_at ON files (user_id, folder_id,
 | `conversations.user_id` `ON DELETE CASCADE` | Enforces R10 (right to erasure: conversations and, by the existing cascade, messages) |
 | `files.user_id` `ON DELETE RESTRICT` | Enforces R12: a row describes bytes on disk that PostgreSQL cannot delete; a cascade would lose track of them |
 | `UNIQUE (username)` | Enforces R9. The constraint is backed by a B-tree index, which also answers the login query `WHERE username = ?`: no extra index needed |
-| `CHECK (username ~ '^[a-z0-9][a-z0-9._-]{2,49}$')` | Usernames are stored in lower case only, so `Killian` and `killian` can never be two accounts; same rule as `account_policy.py` |
+| `CHECK (username ~ '^[a-z0-9][a-z0-9._-]{2,49}$')` | Usernames are stored in lower case only, so `Killian` and `killian` can never be two accounts; same rule as `app/modules/users/policy.py` |
 | `password_hash VARCHAR(255)`, never the password | R20. Argon2id PHC string (~97 characters): algorithm, parameters and salt travel with the hash, so the parameters can be raised later. `!` = locked account (as in `/etc/shadow`), matched by no password |
 | `role VARCHAR(16)` + `CHECK (role IN ('admin', 'user'))`, `DEFAULT 'user'` | R21 in the database itself; least privilege by default. A `CHECK` rather than a PostgreSQL `ENUM` type: adding a role later is one `ALTER TABLE … CONSTRAINT`, an `ENUM` cannot drop values. A separate `roles` table would be over-design for two fixed values |
 | `is_active BOOLEAN DEFAULT true` | R22: deactivation instead of deletion (reversible, the data is kept; deleting must first remove the bytes on disk, R12) |
@@ -405,8 +405,10 @@ uv run alembic upgrade head                   # apply all pending migrations
 uv run alembic downgrade -1                   # revert the last one
 uv run alembic history                        # list migrations
 uv run alembic upgrade head --sql             # print the SQL without running it
-# After editing app/models.py:
+# After editing a module's models.py (app/modules/*/models.py, each one is
+# imported by migrations/env.py; a NEW module must be added there):
 uv run alembic revision --autogenerate -m "add users table"
+uv run alembic check                          # do the models match the database? (no file written)
 ```
 
 ### Migration history
@@ -525,6 +527,6 @@ folder too (`NUAGE_STORAGE_DIR`), right after the dump, see
   Ghost User strategy (`docs/CLOUD_STORAGE.md` §2.3). Possible next steps:
   `last_login_at` (spot dormant accounts), account deletion (bytes on disk
   first, then the row), per-user quotas.
-- **v0.7 – RAG**: `document_chunks (id, file_id → files.id ON DELETE CASCADE,
+- **v0.9 – RAG**: `document_chunks (id, file_id → files.id ON DELETE CASCADE,
   chunk_index, content, embedding VECTOR(768))` with an HNSW index for similarity
   search (pgvector); `files.is_vectorized` set to true once a file is indexed.

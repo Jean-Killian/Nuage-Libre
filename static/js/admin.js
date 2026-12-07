@@ -8,7 +8,7 @@
  * The "Manage users" entry of the account menu is only shown to
  * administrators, but hiding a button is NOT a security measure: the
  * server checks the role on every one of these requests (403 for a plain
- * user, app/auth.py: require_admin). This script is only the interface.
+ * user, app/modules/users/current_user.py: require_admin). This script is only the interface.
  *
  * There is no public sign-up: this dialog is the only way to create an
  * account. The administrator chooses a temporary password (or generates
@@ -33,7 +33,7 @@
   const formDone = $('create-user-done');
   const submitBtn = $('create-user-submit');
 
-  const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{2,49}$/; // same rule as app/services/account_policy.py
+  const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{2,49}$/; // same rule as app/modules/users/policy.py
   const MIN_PASSWORD_LENGTH = 12;
   let me = null;
 

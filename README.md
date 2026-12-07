@@ -56,7 +56,7 @@ document or answer ever leaves the machine.
   "Ghost User"); authentication (v0.6) plugged into that design without
   changing a single data table.
 - 🧠 **RAG preparation**: uploading only *stores* a file (`is_vectorized = false`);
-  an "Add to AI memory" button (inactive until v0.7) and a "RAG context" switch in
+  an "Add to AI memory" button (inactive until v0.9) and a "RAG context" switch in
   the chat prepare the next step.
 - 💬 **Chat with a local LLM** (default: Qwen 3.8 27B, Q4_K_M quantization) with the
   answer streamed token by token. The view **follows the answer** while you are at
@@ -92,48 +92,63 @@ deployment pipeline. See the [Roadmap](#roadmap).
 
 ## Architecture
 
-The backend follows a **layered architecture**: each layer has one
-responsibility and only talks to the layer directly below it.
+The backend is a **modular monolith organised by feature** (since v0.7): one
+application, one database, but one package per feature in `app/modules/`,
+each containing its own layers (router → service → repository). Inside a
+module, the business code depends on **ports** (interfaces) and never on
+FastAPI, SQLAlchemy or httpx; the adapters that talk to the outside world
+fulfil those ports (*light hexagonal architecture*).
 
 ```
  Browser (MacBook / phone, via Tailscale)
    │  HTTP + JSON / NDJSON stream
    ▼
-┌──────────────────────────────────────────────────────────────┐
-│ Presentation layer   app/routers/        HTTP, validation    │
-│                      app/schemas.py      (Pydantic DTOs)     │
-├──────────────────────────────────────────────────────────────┤
-│ Business layer       app/services/       chat logic, Ollama  │
-│                                          client, file rules  │
-├──────────────────────────────────────────────────────────────┤
-│ Data access layer    app/repositories/   all SQL queries,    │
-│                      app/models.py       file storage (disk) │
-└──────────────────────────────────────────────────────────────┘
+┌─────────────────────────── app/main.py (composition root) ─────────────────────┐
+│                                                                                 │
+│  app/modules/   users      folders     files       chat        health           │
+│                 ───────    ───────     ───────     ───────     ───────          │
+│  router.py      /api/auth  /api/       /api/files  /api/chat   /api/health      │
+│                 /api/users  folders                /api/models                  │
+│  service.py     business rules, transactions (units of work), domain errors     │
+│  ports.py       interfaces the service needs (typing.Protocol)                  │
+│  repository.py  SQL adapter of the ports        storage.py: disk adapter        │
+│                                                                                 │
+│  app/core/      config · db (engine, Unit of Work) · errors · security          │
+│  app/adapters/  ollama (implements the chat module's ChatModel port)            │
+└─────────────────────────────────────────────────────────────────────────────────┘
    │ asyncpg (pool)          │ files                │ HTTP (NDJSON)
    ▼                         ▼                      ▼
  PostgreSQL 18 + pgvector   cloud_storage/         Ollama (ROCm, GPU)
  container "nuage-postgres" (2 TB NVMe)            container "ollama"
 ```
 
+Dependencies between modules go one way (`files` → `folders` → `users`,
+`chat` → `users`, `health` → `chat`), through each module's public API
+(`__init__.py`). These rules are **checked automatically** by import-linter
+(`uv run lint-imports`, 9 contracts in `pyproject.toml`).
+
 The identity of the caller (`user_id`) is provided to every route by one
-dependency, `get_current_user_id()` in `app/auth.py`: it verifies the session
-token (cookie or `Authorization: Bearer`) and re-reads the account on every
-request (deactivated or revoked → 401).
+dependency, `get_current_user_id()` (public API of the users module): it
+verifies the session token (cookie or `Authorization: Bearer`) and re-reads
+the account on every request (deactivated or revoked → 401). Services report
+expected failures as domain errors (`app/core/errors.py`), turned into HTTP
+answers by one handler.
 
 How one chat message flows through the system:
 
 ```mermaid
 sequenceDiagram
     participant B as Browser
-    participant R as Router (chat.py)
+    participant R as Router (chat/router_chat.py)
     participant S as ChatService
     participant DB as PostgreSQL
     participant O as Ollama (GPU)
 
     B->>R: POST /api/chat {conversation_id?, message}
-    R->>R: validate (Pydantic, length)
+    R->>R: validate (Pydantic)
     R->>S: prepare()
-    S->>DB: SELECT conversation + last N messages
+    S->>S: length limit (413)
+    S->>DB: unit of work: SELECT conversation + last N messages
     S-->>R: ChatContext (prompt = history + new message)
     R-->>B: 200, start NDJSON stream
     S->>O: POST /api/chat (stream)
@@ -141,12 +156,14 @@ sequenceDiagram
         O-->>S: {thinking|content}
         S-->>B: {"type":"thinking"|"content", "text":...}
     end
-    S->>DB: one transaction: INSERT user msg + answer, then COMMIT
+    S->>DB: one unit of work: INSERT user msg + answer, then COMMIT
     S-->>B: {"type":"done", token_count, generation_ms}
 ```
 
-Design decisions (why NDJSON streaming, why one transaction at the end, why
-UUIDs...) are explained in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Design decisions (why feature modules, why ports, why NDJSON streaming, why
+one transaction at the end, why UUIDs...) are explained in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and in the
+[Architecture Decision Records](docs/adr/README.md).
 
 ---
 
@@ -167,6 +184,7 @@ UUIDs...) are explained in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Containers | Podman + podman-compose | Rootless containers on an immutable OS |
 | Tests | pytest, pytest-asyncio, httpx | Integration tests against a real test database |
 | Quality | Ruff | Linter (incl. security rules) and formatter |
+| Architecture checks | import-linter | The rules between modules and layers fail the build when broken |
 | Dependencies | **uv** (`pyproject.toml` + `uv.lock`) | One tool for Python, the virtual environment and reproducible, checksummed installs |
 | Host | Bazzite (Fedora Atomic), Tailscale VPN | Stable 24/7 server, private remote access |
 
@@ -354,16 +372,21 @@ and nothing is saved.
 ## Tests
 
 ```bash
-uv run pytest -v             # 215 tests, ~6 seconds, no GPU needed
+uv run pytest -v             # 233 tests, ~6 seconds, no GPU needed
 uv run ruff check .          # lint (incl. security rules)
 uv run ruff format --check .
+uv run lint-imports          # architecture rules (9 contracts)
 ```
 
 The tests run against a dedicated `nuage_libre_test` database (never the real
 one), store uploads in a temporary folder (never the real storage) and replace
 Ollama with a fake, deterministic model. Authentication is not bypassed: the
-tests send real signed tokens, and real Argon2id hashes for the sign-in tests. The full test plan,
-with the requirement covered by each test, is in [docs/TEST_PLAN.md](docs/TEST_PLAN.md).
+tests send real signed tokens, and real Argon2id hashes for the sign-in tests.
+The services are also tested alone, with in-memory fakes of their ports (no
+database, no GPU). The test folders mirror the application
+(`tests/modules/<module>/`, `tests/core/`, `tests/adapters/`). The full test
+plan, with the requirement covered by each test, is in
+[docs/TEST_PLAN.md](docs/TEST_PLAN.md).
 
 ---
 
@@ -372,39 +395,25 @@ with the requirement covered by each test, is in [docs/TEST_PLAN.md](docs/TEST_P
 ```
 NuageLibre/
 ├── app/
-│   ├── main.py                 # FastAPI app: routers, Origin check, initial admin, static files
-│   ├── auth.py                 # who is calling: get_current_user, require_admin (RBAC)
-│   ├── security.py             # Argon2id hashing, JWT create/verify (pure functions)
-│   ├── csrf.py                 # refuse cross-origin POST/PATCH/DELETE (Origin check)
-│   ├── config.py               # typed settings from env / .env
-│   ├── database.py             # async engine, connection pool, sessions
-│   ├── dependencies.py         # dependency injection wiring
-│   ├── models.py               # ORM tables (User, Conversation, Message, Folder, StoredFile)
-│   ├── schemas.py              # API input/output DTOs (Pydantic)
-│   ├── routers/                # presentation layer (HTTP routes)
-│   │   ├── auth.py             # sign in / out, me, change password
-│   │   ├── users.py            # account management (admin only)
-│   │   ├── chat.py
-│   │   ├── conversations.py
-│   │   ├── files.py            # private cloud: upload, list, summary, download
-│   │   ├── folders.py          # folders: create, list, path
-│   │   ├── health.py
-│   │   └── models.py           # model menu
-│   ├── services/               # business layer
-│   │   ├── user_service.py     # sign-in, passwords, accounts, initial administrator
-│   │   ├── account_policy.py   # pure rules: usernames, display names, password policy
-│   │   ├── chat_service.py     # chat orchestration + persistence
-│   │   ├── file_service.py     # upload / download rules, disk + DB consistency
-│   │   ├── file_policy.py      # pure rules: file and folder names, MIME types, safe preview
-│   │   ├── folder_service.py   # folder rules: owner, depth, name conflicts
-│   │   ├── model_catalog.py    # installed models, allow-list validation
-│   │   └── ollama_client.py    # Ollama HTTP protocol
-│   └── repositories/           # data access layer
-│       ├── user_repository.py  # SQL on the users table
-│       ├── conversation_repository.py
-│       ├── file_repository.py  # SQL on the files table
-│       ├── folder_repository.py # SQL on the folders table (recursive path query)
-│       └── file_storage.py     # the only code touching the storage folder
+│   ├── main.py                 # composition root: modules' routers, error handler, Origin check,
+│   │                           # initial admin at startup, static files (no business logic)
+│   ├── core/                   # shared foundation, knows no feature
+│   │   ├── config.py           # typed settings from env / .env
+│   │   ├── db.py               # engine, sessions, Base, SqlUnitOfWork, PersistenceError
+│   │   ├── errors.py           # DomainError hierarchy (HTTP status + user message)
+│   │   ├── error_handlers.py   # the single DomainError → HTTP translation
+│   │   ├── text.py             # invisible-character removal (names)
+│   │   └── security/           # passwords.py (Argon2id), tokens.py (JWT), csrf.py (Origin check)
+│   ├── adapters/
+│   │   └── ollama/client.py    # Ollama HTTP protocol (implements chat.ports.ChatModel)
+│   └── modules/                # one package per feature, same files in each:
+│       │                       # router, schemas, service, policy, errors, ports,
+│       │                       # repository, models, deps, __init__ (public API)
+│       ├── users/              # sign-in, accounts, roles, current_user.py, bootstrap.py
+│       ├── folders/            # folders: create, list, path (the reference module)
+│       ├── files/              # private cloud: upload, list, summary, download; storage.py (disk)
+│       ├── chat/               # streamed chat, conversations, model menu (catalog.py)
+│       └── health/             # database and AI engine up or down
 ├── static/
 │   ├── index.html              # web UI structure (single page)
 │   ├── css/                    # themes.css (tokens + 3 themes), app.css (layout, chat), files.css,
@@ -416,13 +425,13 @@ NuageLibre/
 │   └── vendor/                 # pinned third-party JS/CSS (+ README, SHA256SUMS)
 ├── migrations/                 # Alembic: versioned schema changes
 ├── db/init/01-create-roles.sh  # PostgreSQL roles & privileges bootstrap
-├── tests/                      # pytest suite
+├── tests/                      # pytest suite: core/, adapters/, modules/<module>/ (mirrors app/)
 ├── docs/                       # architecture, cloud storage, database, operations, test plan, skills map
 │   └── adr/                    # Architecture Decision Records: one file per decision
 ├── scripts/backup.sh           # manual backup: database dump + stored files (docs/OPERATIONS.md)
 ├── compose.yaml                # PostgreSQL container
 ├── alembic.ini
-├── pyproject.toml              # dependencies + pytest & ruff configuration
+├── pyproject.toml              # dependencies + pytest, ruff & import-linter configuration
 ├── uv.lock                     # exact versions and checksums of every dependency
 ├── .python-version             # Python version used for development (uv)
 ├── CHANGELOG.md                # what changed in each version
@@ -484,8 +493,9 @@ stricter separation. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §4.17 and
   account management, login screen; the Ghost User's data handed over to the first administrator
 - [x] v0.6.1 — Foundations: dependencies managed by uv (`pyproject.toml` + `uv.lock`), backup
   script with a tested restore, Architecture Decision Records, changelog
-- [ ] v0.7 — Feature-based modular architecture (refactoring, no new feature): one package per
-  feature, ports & adapters, unit of work, architecture rules checked automatically
+- [x] v0.7 — Feature-based modular architecture (refactoring, no new feature): one package per
+  feature, ports & adapters, unit of work, domain errors, architecture rules checked automatically
+- [ ] v0.7.1 — Front-end split into ES modules (one per feature, like the back-end)
 - [ ] v0.8 — Complete file manager: rename, move, trash, quotas, file-type registry (previews,
   thumbnails, text extraction)
 - [ ] v0.9 — RAG: "Add to AI memory" (background indexing, embeddings in pgvector, hybrid search,
@@ -504,7 +514,7 @@ stricter separation. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §4.17 and
 
 | Document | Content |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers, request lifecycle, design decisions, security |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Feature modules, ports & adapters, unit of work, rules between modules, request lifecycle, design decisions, security |
 | [docs/CLOUD_STORAGE.md](docs/CLOUD_STORAGE.md) | Private cloud: `files` table, Ghost User strategy, life cycle of a file, path traversal and XSS defences, split-screen UI, RAG preparation, folders (§11) |
 | [docs/DATABASE.md](docs/DATABASE.md) | Conceptual / logical / physical data models, roles & privileges, migrations |
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | Development environment (uv), backup and restore procedure |
