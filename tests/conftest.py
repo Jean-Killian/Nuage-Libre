@@ -19,7 +19,7 @@ Test strategy
   Tokens are signed with a random key generated for the test session, so
   a token produced by the tests is worthless against the real server.
 
-Run:  venv/bin/pytest -v
+Run:  uv run pytest -v
 """
 
 import json

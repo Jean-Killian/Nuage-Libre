@@ -1,6 +1,6 @@
-# Python
+# Python (the virtual environment is created by "uv sync" from uv.lock)
+.venv/
 venv/
-aider_venv/
 __pycache__/
 *.pyc
 .pytest_cache/

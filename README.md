@@ -154,7 +154,7 @@ UUIDs...) are explained in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Layer | Technology | Why |
 |---|---|---|
-| Web framework | **FastAPI** 0.162 (Python 3.15) | Async, automatic validation and OpenAPI docs |
+| Web framework | **FastAPI** 0.165 (Python 3.15) | Async, automatic validation and OpenAPI docs |
 | ASGI server | Uvicorn | Runs the async app |
 | ORM / SQL | **SQLAlchemy 2** (async) + asyncpg | Parameterised queries, Python models |
 | Migrations | **Alembic** | Versioned, reversible database schema changes |
@@ -167,6 +167,7 @@ UUIDs...) are explained in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | Containers | Podman + podman-compose | Rootless containers on an immutable OS |
 | Tests | pytest, pytest-asyncio, httpx | Integration tests against a real test database |
 | Quality | Ruff | Linter (incl. security rules) and formatter |
+| Dependencies | **uv** (`pyproject.toml` + `uv.lock`) | One tool for Python, the virtual environment and reproducible, checksummed installs |
 | Host | Bazzite (Fedora Atomic), Tailscale VPN | Stable 24/7 server, private remote access |
 
 ---
@@ -175,7 +176,8 @@ UUIDs...) are explained in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### Prerequisites
 
-- Python ≥ 3.12, Podman
+- [uv](https://docs.astral.sh/uv/) (Python package and project manager; it downloads
+  the Python version written in `.python-version` by itself), Podman
 - Ollama running on `127.0.0.1:11434` with the model pulled:
   ```bash
   podman exec ollama ollama pull hf.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF:Q4_K_M
@@ -185,9 +187,13 @@ UUIDs...) are explained in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ```bash
 cd 05_Source_Code/NuageLibre
-python3 -m venv venv
-venv/bin/pip install -r requirements-dev.txt
+uv sync              # creates .venv with the exact versions of uv.lock (dev tools included)
 ```
+
+`uv run <command>` then runs any tool inside that environment, without
+activating it. Dependencies are declared in `pyproject.toml`; `uv.lock` pins
+the exact version and checksum of every package (see
+[docs/adr/0006](docs/adr/0006-uv-for-dependencies.md)).
 
 ### 2. Create the secrets file
 
@@ -205,20 +211,20 @@ chmod 600 .env
 ### 3. Start PostgreSQL
 
 ```bash
-venv/bin/podman-compose up -d          # first start runs db/init/01-create-roles.sh
+uv run podman-compose up -d            # first start runs db/init/01-create-roles.sh
 podman logs nuage-postgres | tail      # should end with "ready to accept connections"
 ```
 
 ### 4. Create the tables
 
 ```bash
-venv/bin/alembic upgrade head
+uv run alembic upgrade head
 ```
 
 ### 5. Run the application
 
 ```bash
-venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 - Web UI: <http://127.0.0.1:8000>: sign in with `NUAGE_ADMIN_USERNAME` /
@@ -232,7 +238,7 @@ To reach it from another device over Tailscale, listen on the Tailscale
 interface only (not `0.0.0.0`, which would also expose it to the local network):
 
 ```bash
-venv/bin/uvicorn app.main:app --host 100.67.50.109 --port 8000
+uv run uvicorn app.main:app --host 100.67.50.109 --port 8000
 ```
 
 ---
@@ -348,9 +354,9 @@ and nothing is saved.
 ## Tests
 
 ```bash
-venv/bin/pytest -v           # 215 tests, ~6 seconds, no GPU needed
-venv/bin/ruff check .        # lint (incl. security rules)
-venv/bin/ruff format --check .
+uv run pytest -v             # 215 tests, ~6 seconds, no GPU needed
+uv run ruff check .          # lint (incl. security rules)
+uv run ruff format --check .
 ```
 
 The tests run against a dedicated `nuage_libre_test` database (never the real
@@ -411,12 +417,15 @@ NuageLibre/
 ├── migrations/                 # Alembic: versioned schema changes
 ├── db/init/01-create-roles.sh  # PostgreSQL roles & privileges bootstrap
 ├── tests/                      # pytest suite
-├── docs/                       # architecture, cloud storage, database, test plan, skills map
+├── docs/                       # architecture, cloud storage, database, operations, test plan, skills map
+│   └── adr/                    # Architecture Decision Records: one file per decision
+├── scripts/backup.sh           # manual backup: database dump + stored files (docs/OPERATIONS.md)
 ├── compose.yaml                # PostgreSQL container
 ├── alembic.ini
-├── pyproject.toml              # pytest & ruff configuration
-├── requirements.txt            # runtime dependencies
-├── requirements-dev.txt        # + test & dev tools
+├── pyproject.toml              # dependencies + pytest & ruff configuration
+├── uv.lock                     # exact versions and checksums of every dependency
+├── .python-version             # Python version used for development (uv)
+├── CHANGELOG.md                # what changed in each version
 └── .env.example                # configuration template (real .env is git-ignored)
 ```
 
@@ -473,9 +482,21 @@ stricter separation. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §4.17 and
   stealing the scroll, softer glows, interface always revalidated after an update
 - [x] v0.6 — Accounts: sign-in (JWT in an `HttpOnly` cookie, Argon2id), roles admin / member,
   account management, login screen; the Ghost User's data handed over to the first administrator
-- [ ] v0.7 — RAG: "Add to AI memory" (text extraction, embeddings in pgvector, sources cited)
-- [ ] v0.8 — Accessibility audit (RGAA)
-- [ ] v0.9 — Containerised app, CI pipeline (GitHub Actions: lint, tests, image build)
+- [x] v0.6.1 — Foundations: dependencies managed by uv (`pyproject.toml` + `uv.lock`), backup
+  script with a tested restore, Architecture Decision Records, changelog
+- [ ] v0.7 — Feature-based modular architecture (refactoring, no new feature): one package per
+  feature, ports & adapters, unit of work, architecture rules checked automatically
+- [ ] v0.8 — Complete file manager: rename, move, trash, quotas, file-type registry (previews,
+  thumbnails, text extraction)
+- [ ] v0.9 — RAG: "Add to AI memory" (background indexing, embeddings in pgvector, hybrid search,
+  sources cited)
+- [ ] v0.10 — AI agent: tool calling over the user's documents and files, opt-in web search
+  through a self-hosted SearXNG, confirmation before any change
+- [ ] v0.11 — Optional: vision or voice (local models)
+- [ ] v0.12 — Containerised app, CI/CD (GitHub Actions: lint, tests, image build), automated
+  encrypted backups, HTTPS
+- [ ] v0.13 — Accessibility audit (RGAA), installable web app (PWA), GDPR (export, account deletion)
+- [ ] v1.0 — Feature freeze, documentation, demonstration
 
 ---
 
@@ -486,6 +507,8 @@ stricter separation. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §4.17 and
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers, request lifecycle, design decisions, security |
 | [docs/CLOUD_STORAGE.md](docs/CLOUD_STORAGE.md) | Private cloud: `files` table, Ghost User strategy, life cycle of a file, path traversal and XSS defences, split-screen UI, RAG preparation, folders (§11) |
 | [docs/DATABASE.md](docs/DATABASE.md) | Conceptual / logical / physical data models, roles & privileges, migrations |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Development environment (uv), backup and restore procedure |
+| [docs/adr/](docs/adr/README.md) | Architecture Decision Records: context, decision, alternatives, consequences |
 | [docs/TEST_PLAN.md](docs/TEST_PLAN.md) | Test strategy, test cases and results |
 | [docs/SKILLS_MAPPING.md](docs/SKILLS_MAPPING.md) | Mapping of this work to the CDA professional skills (CP 1–11) |
 | [AGENTS.md](AGENTS.md) | Instructions for AI coding assistants working on this repository |

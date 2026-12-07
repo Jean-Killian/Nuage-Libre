@@ -41,8 +41,8 @@
 **Run**
 
 ```bash
-venv/bin/pytest -v
-venv/bin/ruff check . && venv/bin/ruff format --check .
+uv run pytest -v
+uv run ruff check . && uv run ruff format --check .
 ```
 
 ## 2. Test cases

@@ -1,9 +1,49 @@
-# Tool configuration (the app is not packaged; dependencies are in requirements*.txt).
+# Project metadata, dependencies and tool configuration, in one standard file
+# (PEP 621 for [project], PEP 735 for [dependency-groups]).
+#
+# Dependencies are managed with uv (https://docs.astral.sh/uv/):
+#   - this file says which libraries the project needs and which versions
+#     are COMPATIBLE (lower bounds: ">=");
+#   - uv.lock records the EXACT version and checksum of every package,
+#     direct and transitive, so every machine installs the same thing;
+#   - .python-version fixes the interpreter used for development.
+#
+#   uv sync                 create/update .venv exactly from uv.lock (dev tools included)
+#   uv sync --no-dev        runtime dependencies only (what the container will use)
+#   uv run pytest           run a command inside .venv (no need to "activate" it)
+#   uv add <package>        add a dependency here AND update uv.lock
+#   uv lock --upgrade       move every package to its latest compatible version
+#
+# The application is not an installable package (no [build-system]): uv
+# treats it as a "virtual" project and only installs its dependencies.
+
 [project]
 name = "nuage-libre"
-version = "0.6.0"
+version = "0.6.1"
 description = "Self-hosted private cloud and AI chat backed by local LLMs."
 requires-python = ">=3.12"
+# Runtime dependencies: direct dependencies only, uv resolves the rest.
+dependencies = [
+    "fastapi>=0.162.0",              # web framework (routing, validation, OpenAPI docs)
+    "uvicorn[standard]>=0.54.0",     # ASGI server that runs the FastAPI app
+    "httpx>=0.28.1",                 # async HTTP client used to talk to Ollama
+    "pydantic-settings>=2.16.2",     # typed configuration from environment / .env
+    "sqlalchemy[asyncio]>=2.1.8",    # ORM and SQL toolkit
+    "asyncpg>=0.32.0",               # async PostgreSQL driver
+    "alembic>=1.20.1",               # database schema migrations
+    "pwdlib[argon2]>=0.3.1",         # password hashing with Argon2id (maintained successor of passlib)
+    "pyjwt>=2.15.1",                 # signed session tokens (JWT, HS256)
+]
+
+[dependency-groups]
+# Development and test tools, installed by "uv sync" but not by "uv sync --no-dev".
+dev = [
+    "pytest>=9.2.0",                 # test runner
+    "pytest-asyncio>=1.4.1",         # run async test functions
+    "python-dotenv>=1.2.4",          # tests read the test database URLs from .env
+    "ruff>=0.17.4",                  # linter + formatter
+    "podman-compose>=1.6.0",         # runs compose.yaml with Podman
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

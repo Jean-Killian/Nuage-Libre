@@ -1,7 +1,7 @@
 # Nuage Libre - container stack (Podman / Docker Compose format).
 #
-# Start:   venv/bin/podman-compose up -d
-# Stop:    venv/bin/podman-compose down          (data is kept in the volume)
+# Start:   uv run podman-compose up -d
+# Stop:    uv run podman-compose down          (data is kept in the volume)
 # Logs:    podman logs -f nuage-postgres
 #
 # Only PostgreSQL is defined for now. Ollama already runs in its own

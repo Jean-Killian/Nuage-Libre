@@ -10,7 +10,7 @@ request travels through it, and **why** each technical choice was made.
  │                                                                           │
  │  MacBook ─┐                                                               │
  │           ├── HTTPS/HTTP ──▶  Bazzite server (RX 7900 XTX, 32 GB RAM)     │
- │  Android ─┘                    ├── FastAPI app         (venv, port 8000)  │
+ │  Android ─┘                    ├── FastAPI app         (uv, port 8000)    │
  │                                ├── PostgreSQL 18       (container, 5432)  │
  │                                ├── Ollama + ROCm       (container, 11434) │
  │                                ├── Cloud storage folder (2 TB NVMe)       │

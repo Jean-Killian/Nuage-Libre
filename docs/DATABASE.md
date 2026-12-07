@@ -401,12 +401,12 @@ The schema is versioned like code. Each change is a Python file in
 records the applied version in the `alembic_version` table.
 
 ```bash
-venv/bin/alembic upgrade head                 # apply all pending migrations
-venv/bin/alembic downgrade -1                 # revert the last one
-venv/bin/alembic history                      # list migrations
-venv/bin/alembic upgrade head --sql           # print the SQL without running it
+uv run alembic upgrade head                   # apply all pending migrations
+uv run alembic downgrade -1                   # revert the last one
+uv run alembic history                        # list migrations
+uv run alembic upgrade head --sql             # print the SQL without running it
 # After editing app/models.py:
-venv/bin/alembic revision --autogenerate -m "add users table"
+uv run alembic revision --autogenerate -m "add users table"
 ```
 
 ### Migration history
