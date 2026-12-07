@@ -15,8 +15,14 @@ These rules apply to any AI assistant (Claude, Roo Code, Cline, Aider...) workin
    - **Ownership:** every route gets the caller with
      `user_id = Depends(get_current_user_id)` (`app/auth.py`), and every query on
      user-owned data (conversations, files, folders) filters on it. Another user's
-     resource answers 404. Never read `GHOST_USER_ID` directly outside `auth.py`
-     and the tests: authentication (v0.6) will only replace that dependency.
+     resource answers 404, for administrators too. Never read `GHOST_USER_ID`
+     outside `auth.py`, `main.py` (initial administrator) and the tests.
+   - **Authentication and roles (v0.6):** a new route touching data depends on
+     `get_current_user_id` or `get_current_user` (401 without a session); an
+     administration route depends on `require_admin` (403). Only `/api/health`
+     and the sign-in routes are public. Passwords are only ever hashed through
+     `app/security.py` (Argon2id, in a worker thread); never log a password or a
+     token. Tests use real tokens (`client`, `act_as`), never a bypass.
 3. **Local only:** never add a library or API that sends data to the internet.
    All AI and file processing stays on the Bazzite machine.
 4. **Database changes go through Alembic:** edit `app/models.py`, then

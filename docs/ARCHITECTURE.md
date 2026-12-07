@@ -9,12 +9,12 @@ request travels through it, and **why** each technical choice was made.
  ┌──────────── Tailscale private network (WireGuard, Zero-Trust) ────────────┐
  │                                                                           │
  │  MacBook ─┐                                                               │
- │           ├── HTTPS/HTTP ──▶  Bazzite server (RX 7900 XTX, 32 GB RAM)      │
- │  Android ─┘                    ├── FastAPI app         (venv, port 8000)   │
- │                                ├── PostgreSQL 18       (container, 5432)   │
- │                                ├── Ollama + ROCm       (container, 11434)  │
- │                                ├── Cloud storage folder (2 TB NVMe)        │
- │                                └── Samba file share    (2 TB NVMe)         │
+ │           ├── HTTPS/HTTP ──▶  Bazzite server (RX 7900 XTX, 32 GB RAM)     │
+ │  Android ─┘                    ├── FastAPI app         (venv, port 8000)  │
+ │                                ├── PostgreSQL 18       (container, 5432)  │
+ │                                ├── Ollama + ROCm       (container, 11434) │
+ │                                ├── Cloud storage folder (2 TB NVMe)       │
+ │                                └── Samba file share    (2 TB NVMe)        │
  └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -31,6 +31,7 @@ devices.
 | Business | `app/services/` | Chat orchestration, prompt building, transaction boundaries, talking to Ollama | Know about HTTP status codes or write SQL |
 | Data access | `app/repositories/`, `app/models.py` | Every database query, ORM mapping; every file read/write on the storage disk (`file_storage.py`) | Commit transactions or contain business rules |
 | Infrastructure | `app/database.py`, `app/config.py`, `migrations/`, `db/` | Connection pool, configuration, schema versioning | — |
+| Security (cross-cutting, v0.6) | `app/auth.py`, `app/security.py`, `app/csrf.py` | Who is calling (`get_current_user`), what they may do (`require_admin`); password hashing and tokens (pure functions); refusing cross-origin writes | Contain business rules or query anything but the caller's own account |
 
 **Why layers?**
 
@@ -52,8 +53,9 @@ instantiated inside route functions, which lets the tests replace any
 dependency with `app.dependency_overrides`.
 
 The identity of the caller is injected the same way:
-`user_id = Depends(get_current_user_id)` (`app/auth.py`). It is the single
-place that will change when authentication arrives (§4.11).
+`user_id = Depends(get_current_user_id)` (`app/auth.py`). Since v0.6 it reads
+and verifies the session token of the request; it was the single place that
+changed when authentication arrived (§4.11, §4.17).
 
 ## 3. Request lifecycle: sending a chat message
 
@@ -325,9 +327,13 @@ It is gone: fonts are served locally too (`static/fonts/`), so opening the UI
 makes no request outside the machine. An automated test enforces it
 (`T-SEC-04`).
 
-### 4.11 Multi-user foundation: the "Ghost User"
+### 4.11 Multi-user foundation: the "Ghost User" (v0.5)
 
-Authentication comes in v0.6, but the data model is multi-user **now**: a
+*Historical design, completed by authentication in v0.6 (§4.17): the seam
+worked as planned, only `app/auth.py` changed among the layers that read or
+write user data.*
+
+Authentication came in v0.6, but the data model was multi-user **from v0.5**: a
 minimal `users` table, `conversations.user_id` and `files.user_id` as NOT NULL
 foreign keys, and every repository query filtered by `user_id`. Until login
 exists, that id is always the **Ghost User**, a real row seeded by migration
@@ -436,6 +442,124 @@ its ETag; an unchanged file costs a `304 Not Modified` of a few bytes
 (test T-UI-03). On a local network this costs nothing noticeable, and an
 update is always seen whole.
 
+### 4.17 Authentication and access control (v0.6)
+
+Nuage Libre now has real accounts: each person signs in, sees only their own
+conversations, files and folders, and only an administrator manages the
+accounts. It closes the risk "Broken access control" of §5 (OWASP A01, the
+first risk of the OWASP Top 10 2021).
+
+```
+ Browser                         FastAPI                                  PostgreSQL
+    │ POST /api/auth/login          │                                          │
+    │ {"username","password"} ─────▶│ UserService.authenticate                 │
+    │                               │   SELECT user WHERE username = ? ───────▶│
+    │                               │   Argon2id verify (worker thread)        │
+    │◀── 200 + Set-Cookie:          │   create_access_token(sub, ver) HS256    │
+    │    nuage_session=<JWT>;       │                                          │
+    │    HttpOnly; SameSite=Lax     │                                          │
+    │                               │                                          │
+    │ GET /api/conversations        │                                          │
+    │ Cookie: nuage_session=… ─────▶│ SameOriginMiddleware (unsafe methods)    │
+    │                               │ get_current_user: verify signature, exp  │
+    │                               │   SELECT user WHERE id = sub ───────────▶│
+    │                               │   active? token_version == ver?          │
+    │                               │ route → repository                       │
+    │                               │   … WHERE user_id = <caller> ───────────▶│
+    │◀── 200 [only the caller's]    │                                          │
+```
+
+**Status codes, and why they differ.**
+
+| Situation | Answer | Reason |
+|---|---|---|
+| No session, or an invalid / expired / revoked token | **401** + `WWW-Authenticate: Bearer` | "Who are you?": the interface shows the login screen |
+| Signed in, but the route needs the admin role (`/api/users`) | **403** | The caller is known and simply not allowed; hiding the existence of the admin routes would protect nothing (they are in the public source code) |
+| Signed in, but the conversation / file / folder belongs to someone else | **404** | Same answer as an id that does not exist: the API never confirms that someone else's id is valid (IDOR prevention, unchanged since v0.5) |
+
+**Decision 1: a signed JWT, re-checked against the database.** Alternatives:
+
+| Option | Pros | Cons |
+|---|---|---|
+| Server-side sessions (random id in a cookie, `sessions` table) | Trivial revocation | One more table, one write per login, a clean-up job for expired rows |
+| Pure stateless JWT (trust the token until it expires) | No database access to authenticate | **Cannot be revoked**: a deactivated account or a changed password would keep working for hours |
+| **JWT + one primary-key lookup per request** ✅ | Signed, standard (RFC 7519), no session table; revocable at once through `users.is_active` and `users.token_version` | One indexed `SELECT` per request (negligible next to the request's own queries) |
+
+The token carries `sub` (user id), `ver` (token version), `iss`, `iat`, `exp`
+(12 h by default). Verification accepts **only** HS256 (never the algorithm
+written in the token: no `alg: none`, no algorithm confusion) and requires
+every claim. `NUAGE_SECRET_KEY` has no default value: the server refuses to
+start without a key of at least 32 characters ("fail closed").
+
+**Decision 2: where the browser keeps the token: an HttpOnly cookie.**
+
+| Option | Readable by JavaScript (stolen by an XSS) | Sent by `<a>`, `<img>`, `<iframe>`, `<video>` | CSRF exposure |
+|---|---|---|---|
+| `localStorage` + `Authorization` header | **Yes**: one XSS flaw exfiltrates the session | **No**: native requests cannot carry a custom header; downloads and previews would have to go through `fetch()` + `Blob` (whole file in memory, no Range requests for videos) | None |
+| **`HttpOnly; SameSite=Lax` cookie** ✅ | **No**: `document.cookie` does not show it (checked in the E2E test) | **Yes**: download links, image and PDF previews, video seeking just work, still streamed by the server | Handled: decision 5 |
+
+The `Authorization: Bearer` header is still accepted (scripts, API tests, the
+"Authorize" button of `/docs`), with a token from `POST /api/auth/token`.
+`Secure` is off by default because the app is reached over plain HTTP *inside*
+Tailscale (WireGuard already encrypts the traffic); `NUAGE_COOKIE_SECURE=true`
+turns it on behind HTTPS (e.g. `tailscale serve`).
+
+**Decision 3: Argon2id through `pwdlib`.** Argon2id (RFC 9106, winner of the
+Password Hashing Competition, first choice of the OWASP Password Storage Cheat
+Sheet) is *memory-hard*: each hash takes 64 MiB of RAM, which is exactly what
+the graphics cards used to crack passwords lack. bcrypt (no memory cost,
+passwords truncated at 72 bytes) and PBKDF2 (fast on GPUs) were the
+alternatives. `passlib` is unmaintained since 2020 and relies on the `crypt`
+module removed from Python 3.13; `pwdlib` is its maintained successor. The
+hash is stored in the PHC format (`$argon2id$v=19$m=65536,t=3,p=4$salt$hash`),
+so the parameters can be raised later: an older hash is re-computed at the next
+login (test T-AUTH-14). Hashing runs in a worker thread (it would freeze the
+event loop for every user otherwise), at most 4 at a time (RAM shared with the
+LLM).
+
+**Decision 4: sign-in leaks nothing.** One message ("Invalid username or
+password.") for an unknown user, a wrong password, a deactivated or a locked
+account; and an unknown username still pays for one Argon2 verification
+against a dummy hash, so the response time does not reveal which usernames
+exist (CWE-208, test T-AUTH-04). Password policy (NIST SP 800-63B, ANSSI):
+12 to 128 characters, any character, no composition rules.
+
+**Decision 5: CSRF.** A cookie is attached by the browser even to requests
+triggered by another page. Three layers: `SameSite=Lax` (other sites cannot
+send it with a POST); a JSON or raw-bytes API that another page cannot call
+without a CORS preflight, never granted; and an `Origin` check
+(`app/csrf.py`) refusing any unsafe method coming from another origin. The
+last one covers what SameSite cannot: every **port** of the same machine is
+the *same site*, so another web service of the Bazzite server would otherwise
+get the cookie attached (test T-AUTH-15).
+
+**Decision 6: RBAC with two roles, and data isolation for everyone.**
+`admin` manages accounts (create, list, deactivate, reset a password);
+`user` does not. Being an administrator gives **no** access to other people's
+conversations or files: ownership filters apply to every account (test
+T-SEC-21). There is no public sign-up and no account deletion (deactivation
+is immediate, reversible and keeps the data; deletion must first delete the
+bytes on disk, `files.user_id` is `ON DELETE RESTRICT`). An administrator
+cannot deactivate or demote themselves, so one always remains.
+
+**Decision 7: the upgrade from v0.5 loses nothing.** Migration `a1f4c2e9b7d3`
+gives existing accounts a *locked* password (`!`, as in `/etc/shadow`) and
+makes the Ghost User an administrator. At startup, if no administrator can
+sign in, the account of `.env` (`NUAGE_ADMIN_USERNAME` / `NUAGE_ADMIN_PASSWORD`)
+**claims** the Ghost User's row: same UUID, so every conversation, file and
+folder created before v0.6 belongs to the administrator without moving a single
+row (verified on the real database: 18 conversations, 68 files, 11 folders).
+Once an administrator exists, `.env` is ignored, so editing it can never reset
+a password.
+
+**Known limits.** No rate limiting or lock-out after failed sign-ins (each
+attempt costs Argon2 time, and only Tailscale peers can reach the server; a
+lock-out would also let anyone block an account); no "forgot password" e-mail
+(an administrator resets it); a token stolen *despite* HttpOnly stays valid
+until a password change or deactivation; `/api/health` and `/docs` stay
+public (health check of the future container; the API schema is in the public
+source code anyway).
+
 ## 5. Security
 
 | # | Risk (OWASP reference) | Mitigation in Nuage Libre | Where |
@@ -444,18 +568,41 @@ update is always seen whole.
 | 2 | Injection – XSS | Markdown answers (including KaTeX output) sanitised by DOMPurify before `innerHTML`; KaTeX `trust: false`; all other text via `textContent` | `static/js/app.js` (`renderMarkdown`), T-SEC-03, T-SEC-05 |
 | 2b | Untrusted parameter (model name) | Allow-list of installed chat models, 422 otherwise | `model_catalog.py`, T-SEC-02 |
 | 2c | Software supply chain | Front-end libraries and fonts vendored, pinned, checksummed; no CDN (enforced by a test) | `static/vendor/`, `static/fonts/`, T-SEC-04 |
-| 3 | Broken access control | Every query scoped by `user_id`; another user's data answers 404 (IDOR); composite foreign keys keep folder trees within one user, even for direct SQL. ⚠️ No authentication yet: the caller is always the Ghost User, access relies on Tailscale | `repositories/`, `auth.py`, T-USER-03/04, T-FOLD-09, T-SEC-11; login in v0.6 |
+| 3 | Broken access control (A01) | ✅ Defence in depth, see below: authentication on every data route (401), RBAC for account management (403), every query scoped by `user_id` with 404 for someone else's resource (IDOR), composite foreign keys keeping folder trees within one user even for direct SQL, one disk folder per user | `auth.py`, `routers/users.py`, `repositories/`, T-AUTH-06, T-ADM-05, T-SEC-14, T-SEC-20/21/22, T-USER-03/04, T-FOLD-09, T-SEC-11 |
+| 3f | Identification and authentication failures (A07) | Argon2id hashes (salted, memory-hard); same message and same duration for every failed sign-in; length-based password policy; HS256 only, all claims required, 12 h expiry; immediate revocation (deactivation, `token_version`) | `security.py`, `user_service.py`, T-AUTH-03/04/08/09/12/13, T-ADM-06/08 |
 | 3b | Path traversal (file download) | Paths built only from server UUIDs; typed `uuid` route parameter; ownership filter; `CHECK` constraint on `files.file_path`; containment check after `resolve()` (symlinks included) | `file_storage.py`, T-SEC-07/08, [CLOUD_STORAGE.md](CLOUD_STORAGE.md) §4.2 |
 | 3c | Stored XSS through uploaded files | Inline display only for script-free types; text shown as `text/plain`; `nosniff`; `CSP: sandbox`; HTML/SVG always downloaded | `file_policy.py`, T-SEC-06 |
-| 3d | CSRF (cross-site upload) | Upload requires a custom header and `application/octet-stream` → CORS preflight, never granted; multipart refused (415); folder creation requires `application/json` (a `text/plain` body is refused, 422); `Cross-Origin-Resource-Policy: same-origin` on downloads | `routers/files.py`, `routers/folders.py`, T-FILE-07, T-SEC-13 |
+| 3d | CSRF (cross-site requests carrying the session cookie) | `SameSite=Lax` cookie; `Origin` check on every unsafe method (refuses other sites **and** other ports of the same machine); upload requires a custom header and `application/octet-stream` → CORS preflight, never granted; multipart refused (415); JSON-only bodies (a `text/plain` body is refused, 422); `Cross-Origin-Resource-Policy: same-origin` on downloads | `csrf.py`, `routers/files.py`, `routers/folders.py`, T-AUTH-15, T-FILE-07, T-SEC-13 |
 | 3e | Unbounded recursion | Folder depth limited to 32; the recursive path query is bounded, even on a cycle made by hand | `folder_repository.py`, T-FOLD-07, T-SEC-12 |
 | 4 | Security misconfiguration | DB port bound to localhost; restricted DB role; secrets outside Git | `compose.yaml`, `db/init/` |
-| 5 | Cryptographic failures / secrets | Random passwords in `.env` (`chmod 600`, git-ignored) | `.env.example` |
+| 5 | Cryptographic failures / secrets (A02) | Random passwords and the JWT signing key (`NUAGE_SECRET_KEY`, no default, ≥ 32 characters) in `.env` (`chmod 600`, git-ignored); `SecretStr` keeps them out of logs; the tests sign with their own random key | `.env.example`, `config.py` |
 | 6 | Insecure design – data integrity | FK, CHECK constraint, atomic transactions | `models.py`, `chat_service.py` |
 | 7 | Information disclosure | Generic error messages to clients, details only in logs | `chat_service.py` |
 | 8 | Resource exhaustion (LLM10 *Unbounded Consumption*) | Max message length, bounded history, `limit` validated, fixed context size; uploads: size limit checked before reading (413), `Content-Length` required (411), free-disk reserve (507), streaming in constant memory | `config.py`, routers, `file_service.py` |
 | 8b | Header injection / spoofed file names | Names cleaned: control characters (CR/LF), bidirectional overrides (RTLO), path parts removed; NFC | `file_policy.clean_filename`, T-POL-01 |
 | 9 | Prompt injection (LLM01) | Not exploitable yet (files are stored, not read by the model; no tools). Will be addressed with RAG: documents treated as untrusted data, no tool execution from document content | Roadmap v0.7 |
 
+### 5.1 Broken access control: defence in depth
+
+Each layer below stops an attacker on its own; they do not rely on each other.
+
+| Layer | Who it stops | Mechanism |
+|---|---|---|
+| 1. Network: **Tailscale VPN** | Anyone on the Internet or the local Wi-Fi | The app is reached only through the WireGuard tailnet (device keys, Zero-Trust ACLs); PostgreSQL and Ollama listen on `127.0.0.1` only |
+| 2. Application authentication: **JWT + Argon2id** | A tailnet device without an account (a shared tablet, a guest) | Every data route answers 401 without a valid, non-revoked session (§4.17) |
+| 3. Authorisation: **RBAC** | A signed-in member trying to manage accounts | `require_admin` → 403 on `/api/users` |
+| 4. Ownership: **SQL scoping** | A signed-in user guessing or stealing another user's ids (IDOR) | `WHERE user_id = <caller>` in every repository query → 404; composite foreign keys forbid cross-user folder trees in the database itself |
+| 5. **Disk** | A bug or a tampered row trying to reach another user's bytes | `<storage>/<user_id>/<file_id>` (folders mode 700, files 600), paths built only from server UUIDs, containment check after `resolve()` |
+| 6. **Separate administrative channels (SSH / SMB)** | App accounts reaching the server's files directly | App accounts are rows of `users`, **not** operating-system accounts: they have no SSH login and no Samba access. The Samba share is restricted to the server owner (`valid users = killian`) and the database to `127.0.0.1` |
+
+**Trust boundary, stated honestly.** The server owner is trusted: through SSH
+or the `NuageLibre` Samba share (which contains the storage folder) they can
+read every account's files on disk. That is inherent to self-hosting without
+per-user encryption. Recommended now that several people use the cloud: move
+`NUAGE_STORAGE_DIR` out of the share, or hide it with Samba's `veto files`
+(`docs/CLOUD_STORAGE.md` §9).
+
 References: OWASP Top 10, OWASP Top 10 for LLM Applications (2025),
+OWASP ASVS 4.0 (V2 authentication, V3 session management, V4 access control),
+OWASP Password Storage and CSRF Prevention cheat sheets, NIST SP 800-63B,
 ANSSI recommendations for PostgreSQL deployments.

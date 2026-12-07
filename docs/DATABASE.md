@@ -17,7 +17,7 @@ business rules → conceptual model (MCD) → logical model (MLD) → physical m
 | R6 | Deleting a conversation deletes all its messages. |
 | R7 | A question and its answer are always saved together (never one without the other). |
 | R8 | Each answer records the model that produced it; a conversation can mix several models and remembers the latest one. |
-| R9 | A user has a unique username. Until authentication exists, a single user, the "Ghost User", owns all the data. |
+| R9 | A user has a unique username (lower case, 3 to 50 characters) and a display name. Until v0.6 a single user, the "Ghost User", owned all the data; since v0.6 the initial administrator took over that very account. |
 | R10 | A conversation belongs to exactly one user; a user owns zero or more conversations. Deleting a user deletes their conversations (and their messages). |
 | R11 | A file belongs to exactly one user; a user owns zero or more files. |
 | R12 | A user who still owns files cannot be deleted (their bytes on disk must be removed first). |
@@ -28,6 +28,11 @@ business rules → conceptual model (MCD) → logical model (MLD) → physical m
 | R17 | Two folders in the same place (same parent, or both at the root) never share a name. |
 | R18 | A file is either at the root or in exactly one folder **of the same user**. A folder that still contains files, directly or in a sub-folder, cannot be deleted; deleting an empty folder deletes its (empty) sub-folders. |
 | R19 | A folder is never its own parent, and folders are nested at most 32 levels deep. |
+| R20 | A user signs in with a password, of which only an Argon2id hash is kept; an account with a *locked* password (`!`) cannot sign in. |
+| R21 | A user has exactly one role: `admin` (can also manage the accounts) or `user`. A new account is a `user` unless stated otherwise. |
+| R22 | A user is active or deactivated; a deactivated user cannot sign in, and their sessions end at once. Their data is kept. |
+| R23 | Changing a user's password or deactivating them ends every session opened before (session version). |
+| R24 | At least one active administrator always exists (an administrator cannot deactivate or demote themselves). |
 
 ## 2. Conceptual data model (MCD, Merise)
 
@@ -37,28 +42,39 @@ business rules → conceptual model (MCD) → logical model (MLD) → physical m
 ├────────────────┤ 0,n ───── 1,1  ├────────────────────┤ 0,n ───── 1,1  ├────────────────────┤
 │ id             │                │ id                 │                │ id                 │
 │ username       │                │ title              │                │ role               │
-│ created_at     │                │ model              │                │ content            │
-└────────────────┘                │ created_at         │                │ thinking           │
-        │ 0,n                     │ updated_at         │                │ model              │
-        │                         └────────────────────┘                │ token_count        │
-        │ STORES                                                        │ generation_ms      │
-        │ 1,1                                                           │ created_at         │
-┌────────────────┐                ┌────────────────────┐                └────────────────────┘
-│      FILE      │    IS IN       │      FOLDER        │ 0,1
+│ display_name   │                │ model              │                │ content            │
+│ password_hash  │                │ created_at         │                │ thinking           │
+│ role           │                │ updated_at         │                │ model              │
+│ is_active      │                └────────────────────┘                │ token_count        │
+│ token_version  │                                                      │ generation_ms      │
+│ created_at     │                                                      │ created_at         │
+└────────────────┘                                                      └────────────────────┘
+   0,n │   │ 0,n
+       │   └────── ORGANISES ─────────────┐
+STORES │                               1,1 │
+   1,1 │                                   │
+┌────────────────┐                ┌────────────────────┐
+│      FILE      │     IS IN      │      FOLDER        │ 0,1
 ├────────────────┤ 0,1 ───── 0,n  ├────────────────────┤──┐ IS INSIDE
 │ id             │                │ id                 │  │ (reflexive)
 │ filename       │                │ name               │  │
 │ file_path      │                │ created_at         │──┘ 0,n
 │ mime_type      │                └────────────────────┘
-│ size           │                     1,1 │ ORGANISES
-│ is_vectorized  │                     0,n │ (USER)
+│ size           │
+│ is_vectorized  │
 │ created_at     │
 └────────────────┘
 ```
 
 Cardinalities: a user *owns* 0..n conversations, *stores* 0..n files and
 *organises* 0..n folders (R10, R11, R15); each of them belongs to exactly 1
-user. A conversation *contains* 0..n messages (R2); a message is *contained
+user. In the usual "one-to-many" vocabulary these are **1,N** relationships
+(`users 1 ──< N conversations`, `users 1 ──< N files`): Merise writes the
+minimum too, 0,n on the user's side because a new account owns nothing yet,
+and 1,1 on the other side because a conversation or a file always has exactly
+one owner (R10, R11). Since v0.6 the USER entity also carries the
+authentication attributes (R20 to R23); `role` is a property of the user,
+not a separate entity, because it takes one of two fixed values (R21). A conversation *contains* 0..n messages (R2); a message is *contained
 in* exactly 1 conversation (R3). A file *is in* 0..1 folder (0 = at the
 root) and a folder holds 0..n files (R18). The reflexive association *is
 inside* links a folder to 0..1 parent and 0..n children (R16): the tree.
@@ -70,7 +86,7 @@ physical model enforces it with composite foreign keys.
 
 Each 1,1 – 0,n association becomes a foreign key on the "1,1" side:
 
-- **users** (<u>id</u>, username, created_at)
+- **users** (<u>id</u>, username, display_name, password_hash, role, is_active, token_version, created_at)
 - **conversations** (<u>id</u>, #user_id, title, model, created_at, updated_at)
 - **messages** (<u>id</u>, #conversation_id, role, content, thinking, model, token_count, generation_ms, created_at)
 - **files** (<u>id</u>, #user_id, #folder_id, filename, file_path, mime_type, size, is_vectorized, created_at)
@@ -90,7 +106,12 @@ erDiagram
     conversations ||--o{ messages : contains
     users {
         uuid id PK
-        varchar(50) username "UNIQUE"
+        varchar(50) username "UNIQUE, CHECK lower-case format"
+        varchar(100) display_name
+        varchar(255) password_hash "Argon2id PHC string, or ! = locked"
+        varchar(16) role "CHECK admin|user, DEFAULT user"
+        boolean is_active "DEFAULT true"
+        int token_version "DEFAULT 0"
         timestamptz created_at
     }
     conversations {
@@ -104,14 +125,14 @@ erDiagram
     folders {
         uuid id PK
         uuid user_id FK "ON DELETE CASCADE"
-        uuid parent_id FK "nullable = root; (parent_id, user_id), CASCADE"
+        uuid parent_id FK "nullable = root, (parent_id, user_id), CASCADE"
         varchar(255) name "UNIQUE NULLS NOT DISTINCT per parent"
         timestamptz created_at
     }
     files {
         uuid id PK
         uuid user_id FK "ON DELETE RESTRICT"
-        uuid folder_id FK "nullable = root; (folder_id, user_id), RESTRICT"
+        uuid folder_id FK "nullable = root, (folder_id, user_id), RESTRICT"
         varchar(255) filename
         varchar(255) file_path "UNIQUE, relative"
         varchar(255) mime_type
@@ -136,17 +157,28 @@ erDiagram
 
 SQL generated from the Alembic migrations with `alembic upgrade head --sql`
 (the migration files in `migrations/versions/` are the source of truth). Final
-schema after the five migrations:
+schema after the six migrations:
 
 ```sql
 CREATE TABLE users (
-    id          UUID                     DEFAULT gen_random_uuid() NOT NULL,
-    username    VARCHAR(50)              NOT NULL,
-    created_at  TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+    id             UUID                     DEFAULT gen_random_uuid() NOT NULL,
+    username       VARCHAR(50)              NOT NULL,
+    created_at     TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL,
+    display_name   VARCHAR(100)             NOT NULL,              -- v0.6
+    password_hash  VARCHAR(255)             NOT NULL,              -- v0.6, Argon2id
+    role           VARCHAR(16)              DEFAULT 'user' NOT NULL,  -- v0.6
+    is_active      BOOLEAN                  DEFAULT true NOT NULL,    -- v0.6
+    token_version  INTEGER                  DEFAULT 0 NOT NULL,       -- v0.6
     PRIMARY KEY (id),
-    CONSTRAINT uq_users_username UNIQUE (username)
+    CONSTRAINT uq_users_username UNIQUE (username),
+    CONSTRAINT ck_users_role CHECK (role IN ('admin', 'user')),
+    CONSTRAINT ck_users_username_format CHECK (username ~ '^[a-z0-9][a-z0-9._-]{2,49}$'),
+    CONSTRAINT ck_users_display_name_not_empty CHECK (display_name <> ''),
+    CONSTRAINT ck_users_password_hash_not_empty CHECK (password_hash <> '')
 );
--- Seeded by the migration: the Ghost User (see app/auth.py)
+-- Seeded by migration c3e9a1d4b7f2: the Ghost User (see app/auth.py), locked
+-- and made administrator by a1f4c2e9b7d3, then claimed at startup by the
+-- initial administrator of .env (same id: it keeps all the existing data).
 INSERT INTO users (id, username) VALUES ('a644871e-8417-4565-91f6-0813f368ff3c', 'ghost');
 
 CREATE TABLE conversations (
@@ -228,7 +260,13 @@ CREATE INDEX ix_files_user_id_folder_id_created_at ON files (user_id, folder_id,
 | `user_id NOT NULL` **without default** | "Fail closed": a row whose owner was forgotten is refused (R10, R11), never silently given to the Ghost User |
 | `conversations.user_id` `ON DELETE CASCADE` | Enforces R10 (right to erasure: conversations and, by the existing cascade, messages) |
 | `files.user_id` `ON DELETE RESTRICT` | Enforces R12: a row describes bytes on disk that PostgreSQL cannot delete; a cascade would lose track of them |
-| `UNIQUE (username)` | Enforces R9 |
+| `UNIQUE (username)` | Enforces R9. The constraint is backed by a B-tree index, which also answers the login query `WHERE username = ?`: no extra index needed |
+| `CHECK (username ~ '^[a-z0-9][a-z0-9._-]{2,49}$')` | Usernames are stored in lower case only, so `Killian` and `killian` can never be two accounts; same rule as `account_policy.py` |
+| `password_hash VARCHAR(255)`, never the password | R20. Argon2id PHC string (~97 characters): algorithm, parameters and salt travel with the hash, so the parameters can be raised later. `!` = locked account (as in `/etc/shadow`), matched by no password |
+| `role VARCHAR(16)` + `CHECK (role IN ('admin', 'user'))`, `DEFAULT 'user'` | R21 in the database itself; least privilege by default. A `CHECK` rather than a PostgreSQL `ENUM` type: adding a role later is one `ALTER TABLE … CONSTRAINT`, an `ENUM` cannot drop values. A separate `roles` table would be over-design for two fixed values |
+| `is_active BOOLEAN DEFAULT true` | R22: deactivation instead of deletion (reversible, the data is kept; deleting must first remove the bytes on disk, R12) |
+| `token_version INTEGER DEFAULT 0` | R23: each session token carries the value it was issued with; incrementing it revokes all older tokens at once (a JWT cannot be "deleted") |
+| `users.id` unchanged by authentication | The tables holding the data (`conversations`, `files`, `folders`) did not change at all in v0.6: they already referenced `users (id)` |
 | `files.file_path` relative + `UNIQUE` + `CHECK` (no leading `/`, no `..`) | Enforces R13; a row can never designate a file outside the storage folder (path traversal defence in the database itself) |
 | `BIGINT size` | A 32-bit `INTEGER` overflows at 2 GiB, the default upload limit |
 | `is_vectorized BOOLEAN DEFAULT false` | Enforces R14 |
@@ -327,6 +365,29 @@ The composite foreign keys, `NULLS NOT DISTINCT`, `RESTRICT` / `CASCADE` and
 the bounded recursion are verified by the automated tests, which connect as
 `nuage_app` too (T-SEC-11, T-SEC-12, T-FOLD-14 to T-FOLD-17).
 
+### Verification of the v0.6 columns (performed on 2026-11-13, test database)
+
+Connected as `nuage_app`, which keeps exactly its four DML rights on `users`:
+
+```
+privileges of nuage_app on users: DELETE, INSERT, SELECT, UPDATE              ✅
+ALTER TABLE users DROP CONSTRAINT ck_users_role;
+ERROR:  must be owner of table users                                          ✅
+UPDATE users SET role = 'superadmin' WHERE username = 'killian';
+ERROR:  new row for relation "users" violates check constraint "ck_users_role"  ✅
+INSERT INTO users (username, display_name, password_hash) VALUES ('Admin', 'X', 'h');
+ERROR:  new row for relation "users" violates check constraint "ck_users_username_format"  ✅
+INSERT INTO users (username, password_hash) VALUES ('eve', 'h');
+ERROR:  null value in column "display_name" of relation "users" violates not-null constraint  ✅
+INSERT INTO users (username, display_name, password_hash) VALUES ('eve', 'Eve', '');
+ERROR:  new row for relation "users" violates check constraint "ck_users_password_hash_not_empty"  ✅
+```
+
+Note: the application role can still `UPDATE users SET role = 'admin'` (it
+needs `UPDATE` to change passwords). Who may do it is decided by the
+application (`require_admin`); a compromise of the application process
+itself is outside what database rights can prevent.
+
 ### Network exposure
 
 The container publishes port 5432 on `127.0.0.1` only (`compose.yaml`): the
@@ -357,6 +418,7 @@ venv/bin/alembic revision --autogenerate -m "add users table"
 | `c3e9a1d4b7f2` | 2026-11-12 | Create `users` + seed the Ghost User; add `conversations.user_id` (nullable → backfill → NOT NULL → FK); replace the `updated_at` index by `(user_id, updated_at)` | Schema + **data** migration |
 | `d8f2b6e1a5c4` | 2026-11-12 | Create `files` (FK RESTRICT, UNIQUE path, CHECK constraints, index) | Schema |
 | `6bb4819d7897` | 2026-11-12 | Create `folders` (composite FKs, `UNIQUE NULLS NOT DISTINCT`, CHECKs); add `files.folder_id` (nullable: existing files stay at the root, no backfill) + composite FK; replace the `files` index by `(user_id, folder_id, created_at)` | Schema (v0.5.1) |
+| `a1f4c2e9b7d3` | 2026-11-13 | Authentication: add `users.display_name`, `password_hash`, `role`, `is_active`, `token_version` (nullable → backfill → NOT NULL); existing accounts locked (`!`), Ghost User → `admin`; 4 `CHECK` constraints | Schema + **data** migration (v0.6) |
 
 The second migration shows the two kinds of migration: `ADD COLUMN` changes the
 structure, and an `UPDATE … FROM` join fills the new column for rows that already
@@ -409,6 +471,33 @@ Tested for reversibility (`downgrade` to `d8f2b6e1a5c4`, `upgrade head`,
 `alembic check`: no drift) and by a mutation (the migration without
 `NULLS NOT DISTINCT` makes T-FOLD-17 and T-FOLD-18 fail).
 
+**`a1f4c2e9b7d3` (authentication, v0.6): rewritten by hand, like
+`c3e9a1d4b7f2`.** Autogenerate produced `add_column(..., nullable=False)` for
+`display_name` and `password_hash` (fails on the real database, which holds
+the Ghost User) and no `CHECK` constraint at all (autogenerate does not detect
+them). The script uses the three safe steps again: nullable columns, backfill
+(display name = username, password locked with `!`, Ghost User → `admin`),
+then `NOT NULL` and the constraints, in one transaction.
+
+Tested before touching real data, on the test database: a second "legacy"
+account and a conversation were inserted, the migration applied (both accounts
+locked, Ghost User `admin`, the other `user`, the conversation untouched), the
+`CHECK` constraints refused `superadmin`, `Killian` and a missing display
+name, then `downgrade -1`, `upgrade head` and `alembic check` (no drift).
+Applied to the real database on 2026-11-13 after a `pg_dump` backup; the
+application's startup then **claimed** the Ghost User for the administrator of
+`.env` (same id, nothing moved):
+
+```
+ before (migration only)                     after the first startup of v0.6
+ username | role  | conv | files | folders   username | role  | conv | files | folders
+----------+-------+------+-------+--------   ---------+-------+------+-------+--------
+ ghost    | admin |   18 |    68 |      11   killian  | admin |   18 |    68 |      11
+```
+
+Signed in as `killian`, the API listed the 18 conversations and the summary
+of the 68 files (22.9 MB) and 11 folders; anonymous requests got 401.
+
 Migrations run with the `nuage_owner` role (`NUAGE_MIGRATION_DATABASE_URL`);
 PostgreSQL's transactional DDL means a failing migration is fully rolled back.
 
@@ -430,9 +519,12 @@ folder too (`NUAGE_STORAGE_DIR`), right after the dump, see
 
 ## 8. Next evolutions
 
-- **v0.6 – authentication**: add `password_hash` (Argon2) and possibly `email`
-  to `users`. `conversations` and `files` do not change: they already reference
-  `users` (Ghost User strategy, `docs/CLOUD_STORAGE.md` §2.3).
+- **v0.6 – authentication** ✅ (2026-11-13): `display_name`, `password_hash`
+  (Argon2id), `role`, `is_active`, `token_version` added to `users`;
+  `conversations`, `files` and `folders` did not change, as planned by the
+  Ghost User strategy (`docs/CLOUD_STORAGE.md` §2.3). Possible next steps:
+  `last_login_at` (spot dormant accounts), account deletion (bytes on disk
+  first, then the row), per-user quotas.
 - **v0.7 – RAG**: `document_chunks (id, file_id → files.id ON DELETE CASCADE,
   chunk_index, content, embedding VECTOR(768))` with an HNSW index for similarity
   search (pgvector); `files.is_vectorized` set to true once a file is indexed.

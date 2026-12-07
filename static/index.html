@@ -10,10 +10,13 @@
     static/css/app.css         layout (app bar, split-screen workspace), chat,
                                cloud bubbles, sky, animations
     static/css/files.css       the file manager panel (private cloud)
+    static/css/auth.css        login screen, account menu, dialogs (v0.6)
     static/css/markdown.css    typography of the model's Markdown answers
     static/js/theme.js         theme switcher (+ circular reveal animation)
     static/js/layout.js        view switcher: split-screen / chat / files
     static/js/sky.js           living backgrounds: drifting clouds, starry sky
+    static/js/auth.js          session: login screen, account menu, password (v0.6)
+    static/js/admin.js         "Manage users" dialog, for administrators (v0.6)
     static/js/files.js         file manager: folders, drag & drop upload, download
     static/js/app.js           chat logic: API calls, streaming, conversations
     static/vendor/             pinned third-party libraries: marked, DOMPurify,
@@ -22,7 +25,11 @@
 
   No build step and no framework: the browser loads these files as they are.
 -->
-<html lang="en" data-theme="day" data-view="split">
+<!-- data-auth: "pending" until js/auth.js knows whether a session is open,
+     then "signed-in" (workspace shown) or "signed-out" (login screen). The
+     CSS shows neither while pending, so a signed-in user never sees the
+     login form flash, and a visitor never sees an empty workspace. -->
+<html lang="en" data-theme="day" data-view="split" data-auth="pending">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -60,6 +67,7 @@
   <link rel="stylesheet" href="/static/css/themes.css" />
   <link rel="stylesheet" href="/static/css/app.css" />
   <link rel="stylesheet" href="/static/css/files.css" />
+  <link rel="stylesheet" href="/static/css/auth.css" />
   <link rel="stylesheet" href="/static/css/markdown.css" />
   <link rel="stylesheet" href="/static/vendor/highlight-github-dark.min.css" />
   <!-- KaTeX: typesetting of LaTeX formulas; its CSS loads the math fonts from
@@ -143,6 +151,21 @@
       <path d="M3.5 9.4h17" />
     </svg>
   </template>
+  <!-- Account menu and administration (js/auth.js, js/admin.js). -->
+  <template id="icon-user-check">
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"
+         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+      <circle cx="10" cy="8" r="3.6" />
+      <path d="M3.5 20a6.5 6.5 0 0 1 13 0M16.5 11.5l2 2 3.5-3.5" />
+    </svg>
+  </template>
+  <template id="icon-user-off">
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"
+         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+      <circle cx="10" cy="8" r="3.6" />
+      <path d="M3.5 20a6.5 6.5 0 0 1 13 0M17 10l4 4M21 10l-4 4" />
+    </svg>
+  </template>
   <template id="icon-close">
     <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4"
          stroke-linecap="round" aria-hidden="true" focusable="false">
@@ -215,8 +238,10 @@
         </button>
       </div>
 
+      <div class="appbar-end">
       <!-- Theme switcher: a radio group (only one theme at a time). Arrow keys
-           move between options, as for native radio buttons (js/theme.js). -->
+           move between options, as for native radio buttons (js/theme.js).
+           It stays available on the login screen too. -->
       <div id="theme-switcher" class="pill theme-switcher" role="radiogroup" aria-label="Theme">
         <span class="theme-indicator" aria-hidden="true"></span>
         <button type="button" role="radio" class="theme-option" data-theme-value="day"
@@ -244,7 +269,95 @@
           </svg>
         </button>
       </div>
+
+      <!-- Account (js/auth.js): who is signed in, their role, and the
+           account actions. In the app bar rather than in the chat's
+           history drawer, so it is reachable in all three layouts (the
+           drawer does not exist in "Files only"). A disclosure button
+           (aria-expanded) opening a short list of buttons. -->
+      <div id="account" class="account">
+        <button id="account-btn" type="button" class="pill account-btn" aria-expanded="false"
+                aria-controls="account-menu">
+          <span id="account-avatar" class="avatar" aria-hidden="true"></span>
+          <span class="account-text">
+            <span id="account-name" class="account-name"></span>
+            <span id="account-role" class="role-badge"></span>
+          </span>
+          <svg class="account-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+               stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </button>
+        <div id="account-menu" class="account-menu" hidden>
+          <p class="account-menu-head">Signed in as <strong id="account-username"></strong></p>
+          <button id="manage-users-btn" type="button" class="menu-item" hidden>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
+                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <circle cx="9" cy="8" r="3.4" /><path d="M2.8 19.5a6.2 6.2 0 0 1 12.4 0" />
+              <path d="M15.5 4.8a3.4 3.4 0 0 1 0 6.4M18 13.6a6.2 6.2 0 0 1 3.2 5.9" />
+            </svg>
+            Manage users
+          </button>
+          <button id="change-password-btn" type="button" class="menu-item">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
+                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <circle cx="8" cy="15" r="4" /><path d="m11 12 8.5-8.5M16 7l2.5 2.5M18.5 4.5 21 7" />
+            </svg>
+            Change password
+          </button>
+          <button id="logout-btn" type="button" class="menu-item menu-item--danger">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
+                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M14 4h3.5A2.5 2.5 0 0 1 20 6.5v11a2.5 2.5 0 0 1-2.5 2.5H14M10 16.5 5.5 12 10 7.5M5.5 12H15" />
+            </svg>
+            Sign out
+          </button>
+        </div>
+      </div>
+      </div>
     </header>
+
+    <!-- ===================== Login screen (js/auth.js) =====================
+         Shown instead of the workspace when nobody is signed in (or when
+         the session ended). One soft cloud in the middle of the sky, with
+         the mascot resting on its top edge. The fields carry the standard
+         autocomplete values, so password managers fill them. -->
+    <section id="login-screen" class="login" aria-labelledby="login-title">
+      <div class="login-cloud">
+        <span class="login-mascot js-mascot"></span>
+        <h2 id="login-title" class="login-title">Welcome above the clouds</h2>
+        <p class="login-subtitle">Your files and your AI rest on your own server. Sign in to drift back in.</p>
+        <p id="login-notice" class="login-notice" role="status" hidden></p>
+        <form id="login-form" class="login-form" novalidate>
+          <div class="field">
+            <label class="field-label" for="login-username">Username</label>
+            <input id="login-username" class="field-input" type="text" name="username" autocomplete="username"
+                   autocapitalize="none" spellcheck="false" maxlength="70" required
+                   aria-describedby="login-error" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="login-password">Password</label>
+            <span class="field-with-action">
+              <input id="login-password" class="field-input" type="password" name="password"
+                     autocomplete="current-password" maxlength="128" required aria-describedby="login-error" />
+              <!-- Show / hide the password: helps people who mistype on a
+                   phone or have motor or visual impairments. -->
+              <button type="button" class="field-action js-reveal" aria-controls="login-password"
+                      aria-pressed="false" aria-label="Show password" title="Show password">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
+                     stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7S2.5 12 2.5 12Z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+              </button>
+            </span>
+          </div>
+          <p id="login-error" class="form-error" role="alert" hidden></p>
+          <button id="login-submit" type="submit" class="primary-btn login-submit">Sign in</button>
+        </form>
+        <p class="login-footnote">No account yet? Ask the administrator of this cloud: there is no public sign-up.</p>
+      </div>
+    </section>
 
     <!-- ===================== Workspace: the two panels =====================
          CSS grid with two columns whose widths depend on <html data-view>:
@@ -462,6 +575,104 @@
     </main>
   </div>
 
+  <!-- ===================== Dialogs (v0.6) ================================
+       Native <dialog> opened with showModal(): the browser itself traps the
+       focus inside, makes the rest of the page inert, closes it with
+       Escape and gives it the "dialog" role. No library needed. -->
+  <dialog id="password-dialog" class="dialog" aria-labelledby="password-title">
+    <form id="password-form" class="dialog-body" novalidate>
+      <header class="dialog-header">
+        <div class="dialog-heading">
+          <h2 id="password-title" class="dialog-title">Change your password</h2>
+          <p class="dialog-subtitle">Your other devices will be signed out. This one stays signed in.</p>
+        </div>
+        <button type="button" class="icon-btn dialog-close" data-close aria-label="Close"></button>
+      </header>
+      <!-- A hidden username field lets password managers know WHICH account
+           the new password belongs to. -->
+      <input id="password-username" type="text" autocomplete="username" hidden />
+      <div class="field">
+        <label class="field-label" for="current-password">Current password</label>
+        <input id="current-password" class="field-input" type="password" autocomplete="current-password"
+               maxlength="128" required />
+      </div>
+      <div class="field">
+        <label class="field-label" for="new-password">New password</label>
+        <input id="new-password" class="field-input" type="password" autocomplete="new-password"
+               minlength="12" maxlength="128" required aria-describedby="new-password-hint" />
+        <p id="new-password-hint" class="field-hint">At least 12 characters. A short sentence is easy to remember and hard to guess.</p>
+      </div>
+      <div class="field">
+        <label class="field-label" for="confirm-password">Confirm the new password</label>
+        <input id="confirm-password" class="field-input" type="password" autocomplete="new-password"
+               maxlength="128" required />
+      </div>
+      <p id="password-error" class="form-error" role="alert" hidden></p>
+      <p id="password-done" class="form-success" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="secondary-btn" data-close>Cancel</button>
+        <button id="password-submit" type="submit" class="primary-btn">Change password</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="users-dialog" class="dialog dialog--wide" aria-labelledby="users-title">
+    <div class="dialog-body">
+      <header class="dialog-header">
+        <span class="dialog-mascot js-mascot"></span>
+        <div class="dialog-heading">
+          <h2 id="users-title" class="dialog-title">Manage users</h2>
+          <p class="dialog-subtitle">Who can sign in to this cloud. Everyone, administrators included, only ever sees their own files and conversations.</p>
+        </div>
+        <button type="button" class="icon-btn dialog-close" data-close aria-label="Close"></button>
+      </header>
+
+      <ul id="user-list" class="user-list" aria-label="Accounts"></ul>
+      <p id="users-error" class="form-error" role="alert" hidden></p>
+
+      <form id="create-user-form" class="create-user" novalidate>
+        <h3 class="dialog-section-title">Invite someone</h3>
+        <div class="form-grid">
+          <div class="field">
+            <label class="field-label" for="new-username">Username</label>
+            <input id="new-username" class="field-input" type="text" autocomplete="off" autocapitalize="none"
+                   spellcheck="false" minlength="3" maxlength="50" required aria-describedby="new-username-hint" />
+            <p id="new-username-hint" class="field-hint">Lower-case letters, digits, “.”, “_” or “-”.</p>
+          </div>
+          <div class="field">
+            <label class="field-label" for="new-display-name">Name shown</label>
+            <input id="new-display-name" class="field-input" type="text" autocomplete="off" maxlength="100" required />
+          </div>
+          <div class="field">
+            <label class="field-label" for="new-user-password">Temporary password</label>
+            <span class="field-with-action">
+              <!-- type="text" on purpose: the administrator must read it to
+                   give it to the person, who then changes it. -->
+              <input id="new-user-password" class="field-input field-input--mono" type="text" autocomplete="off"
+                     spellcheck="false" minlength="12" maxlength="128" required aria-describedby="new-user-password-hint" />
+              <button id="generate-password-btn" type="button" class="field-action field-action--text">Generate</button>
+            </span>
+            <p id="new-user-password-hint" class="field-hint">At least 12 characters. They can change it from their account menu.</p>
+          </div>
+          <div class="field">
+            <label class="field-label" for="new-role">Role</label>
+            <span class="select-wrap">
+              <select id="new-role" class="field-input field-select">
+                <option value="user" selected>Member: their own cloud and chats</option>
+                <option value="admin">Admin: can also manage users</option>
+              </select>
+            </span>
+          </div>
+        </div>
+        <p id="create-user-error" class="form-error" role="alert" hidden></p>
+        <p id="create-user-done" class="form-success" role="status" hidden></p>
+        <div class="dialog-actions">
+          <button id="create-user-submit" type="submit" class="primary-btn">Create account</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
   <!-- Libraries first (app.js uses them), then our own scripts.
        `defer` downloads in parallel and runs the scripts in order once the
        HTML is parsed, so every element above already exists. layout.js runs
@@ -474,6 +685,10 @@
   <script defer src="/static/js/sky.js"></script>
   <script defer src="/static/js/theme.js"></script>
   <script defer src="/static/js/layout.js"></script>
+  <!-- auth.js before files.js and app.js: they wait for its "ready"
+       promise (a signed-in session) before loading any data. -->
+  <script defer src="/static/js/auth.js"></script>
+  <script defer src="/static/js/admin.js"></script>
   <script defer src="/static/js/files.js"></script>
   <script defer src="/static/js/app.js"></script>
 </body>

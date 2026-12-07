@@ -194,12 +194,12 @@ sequenceDiagram
     S->>S: clean_filename() → 422 if empty
     S->>S: N > NUAGE_MAX_UPLOAD_BYTES → 413 (body never read)
     S->>D: free_bytes() → 507 if N + reserve does not fit
-    S->>D: save("<user_id>/<file_id>", chunks ≤ limit)
-    D->>D: write ".<file_id>.part" (mode 600) chunk by chunk
-    D->>D: fsync(file) → rename to "<file_id>" (atomic) → fsync(folder)
+    S->>D: save("{user_id}/{file_id}", chunks ≤ limit)
+    D->>D: write ".{file_id}.part" (mode 600) chunk by chunk
+    D->>D: fsync(file) → rename to "{file_id}" (atomic) → fsync(folder)
     D-->>S: bytes written
     S->>S: bytes ≠ N → delete, 400 (truncated upload)
-    S->>DB: BEGIN; INSERT INTO files ...; COMMIT
+    S->>DB: one transaction: INSERT INTO files, then COMMIT
     alt INSERT fails
         S->>D: delete the bytes (compensation) → 500 generic message
     end
@@ -287,8 +287,10 @@ GET /api/files/{id}/download?inline=true -> Content-Disposition: inline     (vie
 | Availability of the server (disk, RAM) | Huge or endless uploads | Bug or malicious client |
 | Privacy of file names and contents | Logs, browser cache, Referer leaks | Anyone with access to logs / the device |
 
-Access to the application itself is, until v0.6, protected only at the
-network level (Tailscale). The measures below do not depend on it.
+Access to the application itself was, until v0.6, protected only at the
+network level (Tailscale); since v0.6 every file route also requires a
+signed-in session (ARCHITECTURE §4.17). The measures below do not depend on
+either.
 
 ### 4.2 Path traversal: how the download route cannot reach system files
 
@@ -613,7 +615,8 @@ out of the share (one setting) or hidden with Samba's `veto files`.
 
 | Limit | Planned answer |
 |---|---|
-| No authentication: access relies on Tailscale | v0.6: JWT in `get_current_user_id()`, Argon2 password hashes in `users` |
+| ~~No authentication: access relies on Tailscale~~ | Done in v0.6: JWT in `get_current_user_id()`, Argon2id hashes in `users` (ARCHITECTURE §4.17) |
+| The storage folder is inside the owner's Samba share: the server owner sees every account's (opaque) files | Move `NUAGE_STORAGE_DIR` out of the share, or `veto files` (§9) |
 | No delete / rename of files | `DELETE /api/files/{id}` (bytes then row, same compensation logic) |
 | No delete / rename / move of folders | Rename = one `UPDATE`; delete = delete the files' bytes first (RESTRICT protects them), then the folder row (sub-folders follow by CASCADE); move = refuse a new parent that is a descendant (cycle), checked by the recursive query |
 | Dropping files onto a folder ROW does not upload into it (only into the folder being shown) | Per-row drop targets |
@@ -740,7 +743,7 @@ sequenceDiagram
         S-->>B: 201 {id, name: "Photos (2)" if taken}
     end
     loop each file, one at a time
-        B->>S: POST /api/files?folder_id=<id> (raw body, streamed)
+        B->>S: POST /api/files?folder_id={id} (raw body, streamed)
         S-->>B: 201
     end
     B->>U: one row in the queue, global progress, then a notice

@@ -1,0 +1,725 @@
+/* =============================================================================
+   Nuage Libre: accounts (v0.6): login screen, account menu, dialogs
+   =============================================================================
+
+   Same rules as app.css: only design tokens (themes.css), organic shapes
+   (asymmetric radii, no rectangular cards), soft motion that the global
+   prefers-reduced-motion rule of app.css turns off.
+
+   Which screen is shown is driven by ONE attribute on <html>, like the
+   theme (data-theme) and the layout (data-view):
+
+       data-auth="pending"     nothing but the sky and the app bar (a few ms)
+       data-auth="signed-out"  the login screen
+       data-auth="signed-in"   the workspace and the account menu
+
+   display: none also removes the hidden parts from the keyboard order and
+   from the accessibility tree: nobody can Tab into the workspace from the
+   login screen.
+
+   Sections
+     1. Screen switching
+     2. App bar: account button, role badge, account menu
+     3. Login screen
+     4. Form fields and buttons (shared by the login screen and the dialogs)
+     5. Dialogs: change password, manage users
+   ========================================================================== */
+
+/* ---- 1. Screen switching -------------------------------------------------- */
+
+.login {
+  display: none;
+}
+
+[data-auth="signed-out"] .login {
+  display: grid;
+}
+
+:root:not([data-auth="signed-in"]) .workspace,
+:root:not([data-auth="signed-in"]) .account,
+:root:not([data-auth="signed-in"]) .view-switcher {
+  display: none;
+}
+
+/* ---- 2. App bar: account ------------------------------------------------ */
+
+/* Right-hand column of the app bar: themes, then the account. Placed in
+   column 3 explicitly: on the login screen the layout switcher (column 2)
+   is not displayed, and auto-placement would otherwise move this group
+   into the centre. */
+.appbar-end {
+  grid-column: 3;
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.account {
+  position: relative;       /* anchor of the menu */
+  min-width: 0;
+}
+
+.account-btn {
+  gap: 9px;
+  padding: 5px 12px 5px 5px;
+  max-width: 260px;
+  color: var(--text);
+  transition: background var(--theme-fade) ease, box-shadow 200ms ease, transform 240ms var(--ease-soft);
+}
+
+.account-btn:hover {
+  background: var(--surface-hover);
+  transform: translateY(-1px);
+}
+
+/* Round "pebble" with the first letter of the name, in the brand gradient. */
+.avatar {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 46% 54% 52% 48% / 52% 46% 54% 48%;
+  background: var(--send-bg);
+  box-shadow: var(--send-glow);
+  color: var(--send-text);
+  font-weight: 900;
+  font-size: 1rem;
+  text-transform: uppercase;
+}
+
+.account-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.15;
+}
+
+.account-name {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.86rem;
+  font-weight: 800;
+}
+
+.account-chevron {
+  flex-shrink: 0;
+  color: var(--text-faint);
+  transition: transform 300ms var(--ease-soft);
+}
+
+.account-btn[aria-expanded="true"] .account-chevron {
+  transform: rotate(180deg);
+}
+
+/* Role badge: the brand gradient for administrators, a quiet frosted
+   pebble for members. The text says the role: colour is never the only
+   carrier of the information (RGAA 3.1). */
+.role-badge {
+  display: inline-block;
+  margin-top: 2px;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 0.66rem;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  background: var(--surface-strong);
+  color: var(--text-soft);
+  box-shadow: 0 0 0 1px var(--hairline);
+}
+
+.role-badge[data-role="admin"] {
+  background: var(--send-bg);
+  color: var(--send-text);
+  box-shadow: none;
+}
+
+@media (max-width: 719px) {
+  /* The app bar's "1fr auto 1fr" keeps the layout switcher exactly centred
+     by making the two side columns EQUAL: with the account added on the
+     right, both would need ~175px and a phone (390px) overflows, the
+     switchers overlapping. On small screens the side columns take their
+     own width and the centre column what is left. */
+  .appbar {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  /* Small screens: the pebble alone (its accessible name is set by JS). */
+  .account-text,
+  .account-chevron {
+    display: none;
+  }
+  .account-btn {
+    padding: 2px;
+  }
+}
+
+.account-menu {
+  position: absolute;
+  z-index: 30;
+  top: calc(100% + 10px);
+  right: 0;
+  width: max-content;
+  min-width: 230px;
+  max-width: calc(100vw - 24px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px;
+  border-radius: 26px 14px 30px 28px / 24px 14px 30px 26px;
+  /* Opaque: the controls underneath must not show through the menu. */
+  background: var(--bubble-ai-bg);
+  box-shadow: var(--bubble-shadow), 0 0 0 1px var(--hairline), var(--bubble-glow);
+  transform-origin: top right;
+  animation: menu-in 260ms var(--ease-soft) both;
+}
+
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96);
+  }
+}
+
+.account-menu-head {
+  margin: 4px 10px 8px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-faint);
+}
+
+.account-menu-head strong {
+  color: var(--text);
+  font-weight: 900;
+}
+
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 16px 20px 18px 14px;
+  font-size: 0.9rem;
+  font-weight: 700;
+  text-align: left;
+  color: var(--text-soft);
+  transition: background 180ms ease, color 180ms ease, transform 220ms var(--ease-soft);
+}
+
+.menu-item:hover {
+  background: var(--surface-hover);
+  color: var(--accent-ink);
+  transform: translateX(2px);
+}
+
+.menu-item--danger:hover {
+  color: var(--error-text);
+}
+
+/* ---- 3. Login screen -------------------------------------------------------- */
+
+.login {
+  /* Second row of the .app grid (where the workspace normally is). */
+  place-items: center;
+  min-height: 0;
+  overflow-y: auto;
+  padding: clamp(24px, 6vh, 64px) 16px clamp(16px, 4vh, 40px);
+}
+
+/* One soft cloud, not a card: generous asymmetric radii and the mascot
+   resting on its top edge (half outside), which breaks the outline. */
+.login-cloud {
+  position: relative;
+  width: min(100%, 430px);
+  margin-top: 46px;         /* room for the half of the mascot above */
+  padding: 64px clamp(22px, 6vw, 40px) 30px;
+  border-radius: 64px 72px 60px 76px / 70px 60px 74px 62px;
+  background: var(--panel-bg);
+  -webkit-backdrop-filter: blur(22px) saturate(1.25);
+  backdrop-filter: blur(22px) saturate(1.25);
+  box-shadow: var(--panel-shadow), inset 0 0 0 1px var(--panel-border);
+  text-align: center;
+  animation: float-in 800ms var(--ease-soft) both;
+}
+
+[data-theme="pro"] .login-cloud {
+  border-radius: 24px;
+}
+
+.login-mascot {
+  position: absolute;
+  top: -50px;
+  left: 50%;
+  width: 118px;
+  translate: -50% 0;        /* "translate", not "transform": the float animation owns transform */
+  animation: mascot-float 5s ease-in-out infinite;
+}
+
+[data-theme="pro"] .login-mascot {
+  animation: none;
+}
+
+.login-title {
+  margin: 0 0 6px;
+  text-wrap: balance;       /* "Welcome above / the clouds", not a lonely last word */
+  font-size: clamp(1.4rem, 5vw, 1.85rem);
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+
+.login-subtitle {
+  margin: 0 auto 22px;
+  text-wrap: balance;
+  max-width: 330px;
+  color: var(--text-soft);
+  font-weight: 600;
+}
+
+.login-notice {
+  margin: -6px 0 18px;
+  padding: 10px 16px;
+  border-radius: 18px 22px 20px 16px;
+  background: var(--thought-bg);
+  color: var(--text-soft);
+  font-size: 0.88rem;
+  font-weight: 700;
+}
+
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  text-align: left;
+}
+
+.login-submit {
+  margin-top: 6px;
+  width: 100%;
+  padding-block: 14px;
+  font-size: 1rem;
+}
+
+.login-footnote {
+  margin: 20px 0 0;
+  text-wrap: balance;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-faint);
+}
+
+/* ---- 4. Form fields and buttons ----------------------------------------------- */
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.field-label {
+  padding-left: 14px;
+  font-size: 0.82rem;
+  font-weight: 800;
+  color: var(--text-soft);
+}
+
+.field-input {
+  width: 100%;
+  min-width: 0;
+  padding: 12px 18px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--input-bg);
+  box-shadow: var(--input-shadow);
+  font: inherit;
+  font-size: 0.98rem;
+  color: var(--text);
+  transition: box-shadow 220ms ease, background var(--theme-fade) ease;
+}
+
+.field-input:focus-visible {
+  box-shadow: var(--input-shadow), var(--focus-ring);
+}
+
+/* The browser checks the constraints (minlength...) only on submit with
+   novalidate: highlight a field our script marked as invalid. */
+.field-input[aria-invalid="true"] {
+  box-shadow: var(--input-shadow), 0 0 0 2px var(--error-border);
+}
+
+.field-input--mono {
+  font-family: var(--font-mono);
+  font-size: 0.9rem;
+}
+
+.field-select {
+  appearance: none;
+  padding-right: 40px;
+  cursor: pointer;
+}
+
+.field-select option {
+  background: var(--sky-base);
+  color: var(--text);
+}
+
+.field-hint {
+  margin: 0;
+  padding-left: 14px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-faint);
+}
+
+/* An input with a button inside its right end (show password, generate). */
+.field-with-action {
+  position: relative;
+  display: flex;
+}
+
+.field-with-action .field-input {
+  padding-right: 54px;
+}
+
+.field-action {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  translate: 0 -50%;
+  display: grid;
+  place-items: center;
+  min-width: 38px;
+  height: 38px;
+  border-radius: var(--radius-pill);
+  color: var(--text-faint);
+  transition: color 200ms ease, background 200ms ease;
+}
+
+.field-action:hover,
+.field-action[aria-pressed="true"] {
+  color: var(--accent-ink);
+  background: var(--surface-hover);
+}
+
+.field-action--text {
+  padding: 0 14px;
+  font-size: 0.8rem;
+  font-weight: 800;
+}
+
+.field-with-action .field-input:has(+ .field-action--text) {
+  padding-right: 110px;
+}
+
+.form-error,
+.form-success {
+  margin: 0;
+  padding: 10px 16px;
+  border-radius: 18px 22px 20px 16px;
+  font-size: 0.86rem;
+  font-weight: 700;
+}
+
+.form-error {
+  background: var(--error-bg);
+  color: var(--error-text);
+  box-shadow: inset 0 0 0 1px var(--error-border);
+}
+
+.form-success {
+  color: var(--success-text);
+  background: var(--thought-bg);
+}
+
+.primary-btn,
+.secondary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 11px 24px;
+  border-radius: var(--radius-pill);
+  font-weight: 900;
+  transition: transform 260ms var(--ease-soft), opacity 200ms ease, background 200ms ease;
+}
+
+.primary-btn {
+  background: var(--send-bg);
+  color: var(--send-text);
+  box-shadow: var(--send-glow);
+}
+
+.primary-btn:hover {
+  transform: translateY(-2px) scale(1.02);
+}
+
+.primary-btn:active {
+  transform: scale(0.97);
+}
+
+.primary-btn:disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.secondary-btn {
+  background: var(--surface-strong);
+  color: var(--text-soft);
+  box-shadow: 0 0 0 1px var(--hairline);
+}
+
+.secondary-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+/* ---- 5. Dialogs ------------------------------------------------------------------ */
+
+.dialog {
+  width: min(100% - 32px, 460px);
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  border: 0;
+  overflow: auto;
+  border-radius: 40px 48px 44px 36px / 38px 44px 46px 40px;
+  /* Opaque, like the AI's cloud bubbles: a form must be read without the
+     page behind showing through (a translucent surface let the chat's
+     welcome text cross the fields). */
+  background: var(--bubble-ai-bg);
+  box-shadow: var(--panel-shadow), inset 0 0 0 1px var(--panel-border), var(--bubble-glow);
+  color: var(--text);
+}
+
+[data-theme="pro"] .dialog {
+  border-radius: 16px;
+}
+
+.dialog[open] {
+  animation: float-in 520ms var(--ease-soft) both;
+}
+
+.dialog::backdrop {
+  background: var(--backdrop);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+
+.dialog--wide {
+  width: min(100% - 32px, 680px);
+}
+
+.dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: clamp(20px, 4vw, 30px);
+}
+
+.dialog-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+
+.dialog-mascot {
+  flex-shrink: 0;
+  width: 58px;
+  margin-top: 2px;
+}
+
+.dialog-heading {
+  flex: 1;
+  min-width: 0;
+}
+
+.dialog-title {
+  margin: 0;
+  font-size: 1.3rem;
+  font-weight: 900;
+  letter-spacing: -0.01em;
+}
+
+.dialog-subtitle {
+  margin: 4px 0 0;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+
+.dialog-close {
+  flex-shrink: 0;
+  width: 38px;
+  height: 38px;
+  transition: transform 240ms var(--ease-soft), color 200ms ease;
+}
+
+.dialog-close:hover {
+  color: var(--accent-ink);
+  transform: rotate(90deg);
+}
+
+.dialog-section-title {
+  margin: 4px 0 0;
+  font-size: 1rem;
+  font-weight: 900;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* -- Manage users: the list of accounts ------------------------------------ */
+.user-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.user-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 22px 28px 24px 20px;
+  transition: background 180ms ease;
+  animation: float-in 500ms var(--ease-soft) both;
+}
+
+.user-row:hover {
+  background: var(--surface-hover);
+}
+
+.user-row.is-inactive .avatar {
+  filter: grayscale(1);
+  opacity: 0.55;
+}
+
+.user-row-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+
+.user-row-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 800;
+}
+
+.user-row-login {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--text-faint);
+}
+
+.user-row-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.user-row-badges .role-badge {
+  margin-top: 0;
+}
+
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.74rem;
+  font-weight: 800;
+  color: var(--text-faint);
+}
+
+.status-badge::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--status-up);
+}
+
+.status-badge.is-inactive::before {
+  background: var(--status-unknown);
+}
+
+.user-action {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 0.8rem;
+  font-weight: 800;
+  color: var(--text-soft);
+  background: var(--surface-strong);
+  box-shadow: 0 0 0 1px var(--hairline);
+  transition: color 180ms ease, transform 220ms var(--ease-soft);
+}
+
+.user-action:hover {
+  color: var(--accent-ink);
+  transform: translateY(-1px);
+}
+
+.user-action:disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.user-you {
+  flex-shrink: 0;
+  padding: 7px 12px;
+  font-size: 0.8rem;
+  font-weight: 800;
+  color: var(--text-faint);
+}
+
+/* -- Manage users: the creation form ----------------------------------------- */
+.create-user {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 18px;
+  border-top: 1px solid var(--hairline);
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 559px) {
+  .user-row {
+    flex-wrap: wrap;
+  }
+  .user-row-badges {
+    order: 3;
+    width: 100%;
+    justify-content: flex-start;
+    padding-left: 50px;
+  }
+}

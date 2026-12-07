@@ -7,7 +7,7 @@
 | Unit | `OllamaClient`: parsing of Ollama's NDJSON protocol, error handling | pytest, `httpx.MockTransport` | Network replaced by hand-written responses |
 | Unit | File rules (`file_policy.py`: names, MIME types, inline allow-list, sandbox) and `FileStorage` (path containment, atomic writes) | pytest, `tmp_path` | No database, no HTTP; a fresh temporary folder per test |
 | Integration | HTTP routes → service → repository → **real PostgreSQL** | pytest, pytest-asyncio, `httpx.ASGITransport` | Real test database; Ollama replaced by `FakeOllama` |
-| Security | SQL injection, input validation, id format, path traversal, stored XSS, IDOR between users, CSRF by design | same as integration | A second user is impersonated through `get_current_user_id` (`act_as` fixture) |
+| Security | SQL injection, input validation, id format, path traversal, stored XSS, IDOR between users, CSRF, authentication (forged / expired / revoked tokens, timing), RBAC | same as integration | Real signed session tokens (`act_as`) and real sign-ins through `/api/auth/login`; real Argon2id hashing |
 | End-to-end (manual + scripted) | Full UI in a real browser with the real model on the GPU | Firefox (WebDriver BiDi script), curl | Everything real |
 | Static analysis | Code style, likely bugs, security smells (Bandit rules) | Ruff | — |
 
@@ -27,8 +27,16 @@
   (`NUAGE_STORAGE_DIR` is overridden before the app is imported), emptied before
   each test and deleted at the end: the real storage on the Lexar disk is never
   touched.
-- `act_as(user_id)` replaces the identity dependency exactly as JWT
-  authentication will in v0.6, to test the isolation between users.
+- Authentication is **not** bypassed (v0.6): the `client` fixture sends a real
+  HS256 session token of the seed account, and `act_as(user_id)` switches to a
+  real token of another account, so every request goes through
+  `get_current_user` (signature, account lookup, active flag, token version).
+  Tokens are signed with a random key generated for the test session (never the
+  key of `.env`). Login tests create accounts with real Argon2id hashes; the
+  other tests use locked accounts (`!`) to stay fast.
+- One test only (T-FILE-11) still overrides `get_current_user_id`
+  (`override_user_id` fixture): it needs an id that NO account has, which a
+  real token can no longer produce (401).
 
 **Run**
 
@@ -87,13 +95,54 @@ venv/bin/ruff check . && venv/bin/ruff format --check .
 
 | ID | Requirement | Expected result |
 |---|---|---|
-| T-USER-01 | The Ghost User is seeded by the migration with the hard-coded id | Row `ghost` exists with `GHOST_USER_ID`; the UUID frozen in the migration equals the one in `app/auth.py` |
-| T-USER-02 | Without authentication, new data belongs to the Ghost User | `conversations.user_id` and `files.user_id` = `GHOST_USER_ID` |
+| T-USER-01 | The Ghost User (seed account) is seeded by the migrations, locked and administrator | Row `ghost` with `GHOST_USER_ID`, `password_hash = '!'`, `role = 'admin'`; the UUID and the `!` frozen in migrations `c3e9a1d4b7f2` and `a1f4c2e9b7d3` equal the ones of `app/auth.py` / `app/models.py` |
+| T-USER-02 | New data belongs to the account of the session token | `conversations.user_id` and `files.user_id` = the signed-in account |
 | T-USER-03 / T-SEC-09 | IDOR: another user's conversation is unreachable | As a second user: list empty, GET 404, continue 404, DELETE 404; the Ghost User's conversation untouched |
 | T-USER-04 / T-SEC-09 | IDOR: another user's file is unreachable | List empty; download 404, content not leaked |
 | T-USER-05 | "Fail closed": no data without owner | `INSERT INTO conversations` without `user_id` → `IntegrityError` (NOT NULL) |
 | T-USER-06 | Deleting a user: conversations cascade, files protected | Conversations and messages deleted; user owning a file → `IntegrityError` on `fk_files_user_id_users` (RESTRICT) |
 | T-USER-07 | Usernames are unique | Second `ghost` → `IntegrityError` on `uq_users_username` |
+
+### Authentication (`tests/test_auth.py`, v0.6)
+
+| ID | Case | Input | Expected |
+|---|---|---|---|
+| T-AUTH-01 | Valid sign-in | Right credentials | 200 + account (no hash); `Set-Cookie: nuage_session=…; HttpOnly; SameSite=lax; Path=/; Max-Age=43200`, no `Secure` by default; the cookie alone then authenticates `/api/auth/me` |
+| T-AUTH-02 | Usernames case-insensitive | `"  Alice "` | Signs in to `alice` |
+| T-AUTH-03 / T-SEC-15 | Every failed sign-in looks the same | Wrong password, unknown user, deactivated account, locked seed account (`!` and a real password) | Always 401 `Invalid username or password.`, no cookie |
+| T-AUTH-04 / T-SEC-16 | Timing attack (CWE-208) | Median of 3 sign-ins, known vs unknown username | Argon2 really runs (> 10 ms); unknown user ≥ 50 % of the known user's time (dummy hash) |
+| T-AUTH-05 | Bounded input | 10 000-character password | 422 before hashing |
+| T-AUTH-06 / T-SEC-14 | Every data route requires a session (17 routes) | No cookie, no header | 401 `Not authenticated.` + `WWW-Authenticate: Bearer`, before body validation |
+| T-AUTH-07 | Public routes stay public | `/`, `/static/js/auth.js`, `/static/css/auth.css`, `/api/health` | 200 (the login screen can load) |
+| T-AUTH-08 / T-SEC-17 | Forged tokens | Other key, `alg: none`, expired, other issuer, no `ver`, `ver: true`, bad `sub`, unknown account, garbage, `Basic` scheme | 401 for each (a well-formed token is 200) |
+| T-AUTH-09 | Deactivation takes effect at once | Account deactivated by SQL | Its token: 200 before, 401 at the next request |
+| T-AUTH-10 | Sign out | `POST /api/auth/logout` | 204, cookie expired with the same attributes (`Max-Age=0`); `/me` → 401; works without a session |
+| T-AUTH-11 | Bearer token for API clients | `POST /api/auth/token` | `{"access_token", "token_type": "bearer", "expires_in": 43200}`, no cookie; usable as `Authorization: Bearer` |
+| T-AUTH-12 | Changing one's password | Wrong current, 9 characters, same as current, then valid | 400 / 422 / 422, then 204 + new cookie; the other session (older token) → 401; old password refused, new accepted |
+| T-AUTH-13 / T-SEC-18 | Passwords stored as Argon2id | Two accounts, same password | Both hashes start with `$argon2id$v=19$m=65536,t=3,p=4$`, differ (salt), do not contain the password |
+| T-AUTH-14 | Weak hashes upgraded | Hash made with m=8 MiB, t=1, p=1 | After a sign-in, re-computed with today's parameters; still signs in |
+| T-AUTH-15 / T-SEC-19 | CSRF: `Origin` check | `DELETE` with `Origin` = another site, another port of the same host, `null` | 403 `Cross-origin request refused.`, conversation kept; GET from another origin, and same origin → allowed |
+| T-AUTH-16 | Upgrade from v0.5: the administrator claims the seed account | Conversation written as the seed account, then bootstrap | `claimed`; `killian` signs in with the Ghost User's id and lists that conversation; the token issued before → 401 |
+| T-AUTH-17 | `.env` used only once | Bootstrap again, other password, no password | `existing` each time; the password is not reset |
+| T-AUTH-18 | No administrator and no password in `.env` | Bootstrap without password | `InitialAdminError` naming `NUAGE_ADMIN_PASSWORD` (startup stops with a clear message) |
+| T-AUTH-19 | Rescue administrator | Seed claimed, then deactivated by SQL | Same username → `InitialAdminError` "already used"; another one → `created`, role `admin` |
+
+### Account management and isolation (`tests/test_user_admin.py`, v0.6)
+
+| ID | Case | Input | Expected |
+|---|---|---|---|
+| T-ADM-01 | Admin lists the accounts | 3 accounts | Admins first, then by username; fields `id, username, display_name, role, is_active, created_at` only |
+| T-ADM-02 | Admin creates an account | `Alice`, `"  Alice  Martin "` | 201 + `Location`; stored as `alice` / `Alice Martin`, role `user`, active; signs in with the temporary password |
+| T-ADM-03 | Invalid accounts (10 cases) | Short / spaced / symbol-first / path-like usernames, passwords of 5, 129 or only spaces, blank or 101-character names, role `superadmin` | 422, nothing created |
+| T-ADM-04 | Username taken | `ALICE` after `alice` | 409 `This username is already taken.` |
+| T-ADM-05 / T-SEC-20 | RBAC: a member gets 403 | GET, POST, PATCH `/api/users` (incl. promoting oneself) | 403 `Administrators only.`, nothing changed; anonymous → 401 |
+| T-ADM-06 | Deactivate, then reactivate | `PATCH {"is_active": false}` then `true` | Old token and sign-in refused at once; after reactivation sign-in works again but the OLD token stays revoked |
+| T-ADM-07 | No self lock-out | Admin deactivates / demotes themselves | 409 for both; renaming oneself works |
+| T-ADM-08 | Password reset by the admin | `PATCH {"password": …}` | Old sessions → 401; old password refused; new one accepted |
+| T-ADM-09 | Role changes apply at the next request | Promote Alice, who then demotes the seed account | Alice: 200 on `/api/users` with the same token; the seed account: 403 with its same token |
+| T-ADM-10 | Invalid updates | Unknown id; `{}`; `username`, `token_version`, `password_hash` | 404; 422; 422 (unknown fields refused) |
+| T-SEC-21 | IDOR end to end, real sign-ins | Alice, Bob (member) and an admin each sign in with their own cookie jar; Bob and the admin know the ids of Alice's conversation, folder and file | List empty; read, continue, delete the conversation → 404; folder listing, folder detail, download, upload into the folder → 404; their summary counts 0 files; Alice's data intact |
+| T-SEC-22 | One disk folder per user | Alice and Bob upload a file with the same name | Bytes at `<storage>/<alice id>/<file id>` and `<storage>/<bob id>/<file id>`, both folders mode 700 |
 
 ### Private cloud (`tests/test_files.py`)
 
@@ -109,7 +158,7 @@ venv/bin/ruff check . && venv/bin/ruff format --check .
 | T-FILE-08 | `Content-Length` required | Chunked body → 411 |
 | T-FILE-09 | Size limit before reading | limit 10: 11 bytes → 413 "the limit is 10 B", 10 bytes → 201 |
 | T-FILE-10 | Free-disk reserve | Reserve of 10¹⁸ bytes → 507, nothing written |
-| T-FILE-11 | Compensation when the INSERT fails | Unknown owner (FK fails) → 500 generic message, bytes deleted, details in the logs |
+| T-FILE-11 | Compensation when the INSERT fails | Unknown owner (FK fails; the id is forced with `override_user_id`, since a real token of a missing account is refused with 401) → 500 generic message, bytes deleted, details in the logs |
 | T-FILE-12 | Interrupted upload | Stream raising mid-way → no file, no row |
 | T-FILE-13 | Limit enforced while streaming | No declared size, 10 bytes for a limit of 8 → `UploadTooLargeError`, nothing written |
 | T-FILE-14 | Truncated body | Declared 1000, received 4 → `IncompleteUploadError`, nothing kept |
@@ -183,14 +232,19 @@ venv/bin/ruff check . && venv/bin/ruff format --check .
 
 ## 3. Results
 
-Run on 2026-11-12 (Python 3.15.0, PostgreSQL 18, pytest 9.2):
+Run on 2026-11-13 (Python 3.15.0, PostgreSQL 18, pytest 9.2):
 
 ```
-159 passed in 1.87s
+215 passed in 5.6s
 ```
 
 (35 tests in v0.4; v0.5 adds 80: 7 multi-user, 25 private cloud, 38 file rules,
-10 storage; v0.5.1 adds 44: 28 folders, 15 folder-name rules, 1 interface cache.)
+10 storage; v0.5.1 adds 44: 28 folders, 15 folder-name rules, 1 interface cache;
+v0.6 adds 56: 35 authentication (17 of them the protected-routes table),
+21 account management and isolation. The suite is slower than in v0.5.1
+because ~40 Argon2id hashes are really computed, 64 MiB each.)
+
+`ruff check .` and `ruff format --check .`: all checks passed.
 
 ### Checking that the tests can actually fail
 
@@ -232,6 +286,25 @@ And for the folders of v0.5.1 (2026-11-12):
 This exercise also revealed a real gap: before T-FOLD-17 and T-FOLD-18 were
 written, the service's own name check hid the database constraint, so no test
 proved that the constraint existed at all.
+
+And for authentication (v0.6, 2026-11-13), scripted: each bug injected alone
+into the source, the three user test files run, then the source restored.
+**12 of 12 detected**:
+
+| Injected bug | Detected by |
+|---|---|
+| Token version not compared (`token_version != ver` removed) | ❌ T-AUTH-12, T-AUTH-16, T-ADM-06, T-ADM-08 |
+| Deactivated accounts accepted by `get_current_user` | ❌ T-AUTH-09 |
+| No dummy hash for unknown usernames (instant answer) | ❌ T-AUTH-04 (timing) |
+| `require_admin` lets everyone in | ❌ T-ADM-05, T-ADM-09 |
+| `Origin` check middleware not installed | ❌ T-AUTH-15 |
+| JWT expiry not verified | ❌ T-AUTH-08 |
+| `/api/models` left public | ❌ T-AUTH-06 |
+| Deactivation does not increment `token_version` | ❌ T-ADM-06 (old session revived by reactivation) |
+| Self lock-out allowed | ❌ T-ADM-07 |
+| Sign-in does not check `is_active` | ❌ T-AUTH-03, T-ADM-06 |
+| Password change keeps the other sessions | ❌ T-AUTH-12 |
+| Session cookie without `HttpOnly` | ❌ T-AUTH-01 |
 
 ## 4. End-to-end test with the real model
 
@@ -458,13 +531,56 @@ Defects found and fixed during this test:
 - **Summary on two lines in split view** with three header buttons: the
   secondary buttons become icons below 860 px of panel width.
 
-## 10. Not covered yet
+## 10. End-to-end test: authentication and accounts (v0.6)
+
+Run on 2026-11-13 with headless Firefox 160 (WebDriver BiDi, real pointer
+clicks and key presses), a separate server on the **test** database and a fake
+Ollama; then the real database was checked through the API (DATABASE.md §6).
+**47 checks, all passed**, no error in the browser console.
+
+| ID | Scenario | Expected | Result |
+|---|---|---|---|
+| E2E-AUTH-01 | Open the app without a session, 3 themes + phone (390 px) | Login screen in the sky, workspace and account hidden, theme switcher usable, username field focused | ✅ |
+| E2E-AUTH-02 | Wrong password | "Wrong username or password…", still signed out; show/hide password works | ✅ |
+| E2E-AUTH-03 | Sign in as the administrator | Workspace shown; chip "Killian · ADMIN"; welcome "Hello Killian! …"; files and models loaded | ✅ |
+| E2E-AUTH-04 / T-SEC-23 | `document.cookie` after sign-in | The session cookie is invisible to JavaScript | ✅ `''` |
+| E2E-AUTH-05 | Account menu | Opens, shows "Manage users"; Escape closes it and gives the focus back to the button | ✅ |
+| E2E-AUTH-06 | Manage users: create `Alice` with a generated password | Modal dialog; 16-character password; "Account @alice created…"; list `@killian, @alice`; Escape closes | ✅ (captured in the 3 themes) |
+| E2E-AUTH-07 | Sign out | Login screen; no conversation left in the page | ✅ |
+| E2E-AUTH-08 | Sign in as Alice | Badge "MEMBER"; no "Manage users"; `/api/users` from the page → 403 | ✅ |
+| E2E-AUTH-09 | Alice changes her password | "Done: your password is changed…", still signed in | ✅ |
+| E2E-AUTH-10 | Alice chats | Her conversation listed | ✅ |
+| E2E-AUTH-11 | Upload through the page, then `<img src="/api/files/{id}/download?inline=true">` | The image loads with the cookie alone (no JavaScript header possible); the same URL with `credentials: 'omit'` → 401 | ✅ `naturalWidth = 1`, 401 |
+| E2E-AUTH-12 | Session revoked behind the page's back (`token_version` + 1 in SQL), then a click | Login screen with "Your session has ended…"; signing in again reloads a clean page | ✅ |
+| E2E-AUTH-13 | Phone 390 px and 360 px, signed in | App bar without overlap; the avatar alone keeps the accessible name "Account: Killian, Admin" | ✅ |
+
+Defects found and fixed during this test:
+
+- **Theme switcher moved to the centre of the app bar** on the login screen:
+  with the layout switcher not displayed, grid auto-placement shifted the
+  right-hand group into the middle column. Fixed with an explicit
+  `grid-column: 3`.
+- **Composer squashed after sign-in** ("Ask anything…" cut in half): its
+  height had been measured while the workspace was hidden (0 px). It is
+  measured again once the session is open.
+- **Dialogs and account menu too translucent** in the day theme: the chat's
+  welcome text showed through the form fields. They now use the opaque
+  bubble colour of each theme.
+- **App bar overflowing on phones**: `1fr auto 1fr` makes both side columns
+  as wide as the widest one; with the account added, 390 px was not enough
+  and the switchers overlapped. Below 720 px the side columns now take their
+  own width.
+- **Unbalanced title** ("Welcome above the / clouds"): `text-wrap: balance`.
+
+## 11. Not covered yet
 
 - Automated browser tests in CI (Playwright) — planned with the CI pipeline (v0.9).
 - Load testing (several concurrent generations, several concurrent uploads).
 - Automated colour-contrast audit of the three themes (planned with the RGAA audit, v0.8).
-- Authentication tests (login, token expiry) — with v0.6; the authorisation
-  logic (isolation between users) is already tested (T-USER-03/04).
+- Brute-force protection: there is no rate limiting nor lock-out yet, so
+  nothing to test (each attempt costs one Argon2 hash; see ARCHITECTURE §4.17).
+- Session expiry after 12 hours in a real browser (covered at the API level by
+  an expired token, T-AUTH-08).
 - Inline audio/video in desktop browsers (manual check), and the UI in Chrome
   and Safari.
 - The native folder dialog and a real drag from the desktop (see the driver

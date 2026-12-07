@@ -1,52 +1,144 @@
 """Identity of the caller: "on behalf of which user is this request made?"
 
-Current mode (v0.5): one single user, the "Ghost User"
-------------------------------------------------------
-Nuage Libre has no login screen yet (authentication is planned for v0.6).
-Instead of writing single-user code now and rewriting it later, every
-user-owned row in the database already carries a ``user_id`` column, and
-every query already filters on it. While there is no authentication, that
-``user_id`` is always the same hard-coded value: the *Ghost User*, a real row
-of the ``users`` table created by the Alembic migration ``c3e9a1d4b7f2``.
-
-Why this design (the "seam" pattern)
-------------------------------------
-Routes never read the constant directly. They declare a dependency::
+The seam, kept from v0.5
+------------------------
+Since v0.5, every route that touches user data declares::
 
     user_id: uuid.UUID = Depends(get_current_user_id)
 
-``get_current_user_id`` is therefore the *only* place that decides who the
-caller is. When JWT authentication arrives, only the body of this function
-changes (read the ``Authorization: Bearer <token>`` header, verify the
-signature and expiry, return the user id stored in the token). The routers,
-services, repositories and the database schema stay exactly as they are,
-because they already work with "a user id" rather than "the only user".
+and every query filters on that id. In v0.5 the function always returned
+the "Ghost User". v0.6 only changed the BODY of this module: it now reads
+and verifies a signed session token. The routers, services, repositories
+and the tables holding the data did not change, which is exactly what the
+seam was designed for.
 
-Tests use the same seam: ``app.dependency_overrides[get_current_user_id]``
-lets a test act as another user and prove that users cannot see each
-other's data (tests/test_users.py).
+How a request is authenticated (``get_current_user``)
+-----------------------------------------------------
+1. Find the token: the ``Authorization: Bearer <token>`` header (scripts,
+   API tests, /docs) or else the ``nuage_session`` cookie (the browser).
+2. Verify it (``security.decode_access_token``): HS256 signature, expiry,
+   issuer. Anything wrong -> 401, without saying what.
+3. Re-read the account in the database (one primary-key lookup) and
+   refuse it if it no longer exists, was deactivated, or if the token's
+   version is older than ``users.token_version`` (password changed since).
+   This step is what makes a stateless JWT revocable immediately.
+4. Return a ``CurrentUser``: a frozen snapshot of the account, not an ORM
+   object, so later commits or rollbacks of the request's session can
+   never change or expire it.
+
+Access control (RBAC) is layered on top:
+
+- ``get_current_user``  -> any signed-in account (401 otherwise);
+- ``require_admin``     -> administrators only (403 for a signed-in user:
+  they ARE identified, they are just not allowed).
+
+Ownership of data is NOT a role question: even an administrator only sees
+their own conversations and files, because every query filters on
+``get_current_user_id()``. Another user's resource answers 404 (IDOR
+prevention, see app/repositories/conversation_repository.py).
 """
 
 import uuid
+from dataclasses import dataclass
 from typing import Final
 
-# Hard-coded on purpose (see module docstring). Generated once with
-# uuid.uuid4(). The SAME literal value is frozen in the migration that seeds
-# the users table (migrations/versions/..._c3e9a1d4b7f2_...): a migration
-# must never import application code, because the code keeps changing while
-# a migration must replay identically forever. Test T-USER-01 checks that
-# both copies stay equal.
+from fastapi import Depends, HTTPException, status
+from fastapi.security import APIKeyCookie, HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import Settings, get_settings
+from app.database import get_session
+from app.models import Role
+from app.repositories.user_repository import UserRepository
+from app.security import SESSION_COOKIE, decode_access_token
+
+# The v0.5 Ghost User, now the "seed account". The migration c3e9a1d4b7f2
+# created it and gave it every piece of data; since v0.6 it cannot sign in
+# (locked password) until the initial administrator CLAIMS it at startup
+# (app/main.py -> UserService.ensure_initial_admin), keeping its id, so the
+# existing data becomes the administrator's. The SAME literal is frozen in
+# the migration (a migration never imports application code); test
+# T-USER-01 checks that both copies stay equal.
 GHOST_USER_ID: Final[uuid.UUID] = uuid.UUID("a644871e-8417-4565-91f6-0813f368ff3c")
 GHOST_USERNAME: Final[str] = "ghost"
 
+# auto_error=False: a missing header or cookie is not an error by itself
+# (the other one may be present); get_current_user decides. Declaring them
+# as FastAPI "security schemes" also adds an "Authorize" button to /docs.
+bearer_scheme = HTTPBearer(auto_error=False, description="Session token (JWT) from POST /api/auth/token.")
+cookie_scheme = APIKeyCookie(
+    name=SESSION_COOKIE, auto_error=False, description="Session cookie set by POST /api/auth/login."
+)
 
-async def get_current_user_id() -> uuid.UUID:
-    """FastAPI dependency: id of the user making the current request.
 
-    v0.5: always the Ghost User. v0.6: decode and verify a JWT instead.
+def _unauthorized() -> HTTPException:
+    """A fresh 401 error (an exception object must not be shared between
+    concurrent requests: raising it records each request's traceback on it).
 
-    It is declared ``async`` even though it does not await anything yet:
-    FastAPI runs plain ``def`` dependencies in a thread pool, which would
-    add a thread hop to every request for no benefit.
+    RFC 6750: a 401 tells the client which authentication scheme to use.
     """
-    return GHOST_USER_ID
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Not authenticated.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+@dataclass(frozen=True)
+class CurrentUser:
+    """The signed-in account making the request (read-only snapshot)."""
+
+    id: uuid.UUID
+    username: str
+    display_name: str
+    role: Role
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == Role.ADMIN
+
+
+async def get_current_user(
+    bearer: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    cookie: str | None = Depends(cookie_scheme),
+    session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> CurrentUser:
+    """FastAPI dependency: the authenticated account, or HTTP 401."""
+    token = bearer.credentials if bearer is not None else cookie
+    if not token:
+        raise _unauthorized()
+    claims = decode_access_token(token, settings)
+    if claims is None:
+        raise _unauthorized()
+
+    # A short transaction of its own, closed before the route runs: the
+    # route receives the same session (FastAPI caches dependencies per
+    # request) and may open its own transaction with session.begin().
+    async with session.begin():
+        user = await UserRepository(session).get(claims.user_id)
+    if user is None or not user.is_active or user.token_version != claims.version:
+        raise _unauthorized()
+    return CurrentUser(
+        id=user.id, username=user.username, display_name=user.display_name, role=Role(user.role)
+    )
+
+
+async def get_current_user_id(user: CurrentUser = Depends(get_current_user)) -> uuid.UUID:
+    """FastAPI dependency: the id of the authenticated account (the seam).
+
+    Every route that reads or writes user-owned data uses it, and passes
+    the id down to the repositories, which put it in their WHERE clauses.
+    """
+    return user.id
+
+
+async def require_admin(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+    """FastAPI dependency: the authenticated account, if it is an administrator.
+
+    401 if not signed in (from get_current_user), 403 if signed in without
+    the admin role: the caller is known, the action is just not allowed.
+    """
+    if not user.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrators only.")
+    return user

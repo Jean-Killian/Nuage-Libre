@@ -171,10 +171,12 @@ async def test_disk_space_reserve_is_enforced(client, override_settings):
     assert files_on_disk() == []
 
 
-async def test_database_failure_removes_the_bytes(client, act_as, caplog):
+async def test_database_failure_removes_the_bytes(client, override_user_id, caplog):
     """T-FILE-11: if the INSERT fails, the file written to disk is deleted
     again (compensation) and the client gets a generic message."""
-    act_as(uuid.uuid4())  # a user that does not exist: the foreign key refuses the row
+    # An id that no account has (a real token of a missing account would be
+    # refused with 401 first): the foreign key then refuses the row.
+    override_user_id(uuid.uuid4())
 
     with caplog.at_level(logging.ERROR):
         response = await upload(client)

@@ -7,3 +7,5 @@ pydantic-settings==2.16.2   # typed configuration from environment / .env
 sqlalchemy[asyncio]==2.1.8  # ORM and SQL toolkit
 asyncpg==0.32.0             # async PostgreSQL driver
 alembic==1.20.1             # database schema migrations
+pwdlib[argon2]==0.3.1       # password hashing with Argon2id (maintained successor of passlib)
+pyjwt==2.15.1               # signed session tokens (JWT, HS256)

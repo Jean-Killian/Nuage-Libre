@@ -16,8 +16,12 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.database import engine
-from app.routers import chat, conversations, files, folders, health, models
+from app.auth import GHOST_USER_ID
+from app.config import get_settings
+from app.csrf import SameOriginMiddleware
+from app.database import SessionLocal, engine
+from app.routers import auth, chat, conversations, files, folders, health, models, users
+from app.services.user_service import UserService
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -41,15 +45,48 @@ class RevalidatedStaticFiles(StaticFiles):
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("app.main")
+
+
+async def ensure_initial_admin() -> None:
+    """Make sure an administrator can sign in (see UserService.ensure_initial_admin).
+
+    Raises InitialAdminError, which stops the server with a clear message,
+    if nobody could sign in and .env does not say who the administrator is:
+    a server nobody can use is better stopped than silently running.
+    """
+    settings = get_settings()
+    password = settings.admin_password.get_secret_value() if settings.admin_password else None
+    async with SessionLocal() as session:
+        outcome = await UserService().ensure_initial_admin(
+            session,
+            seed_user_id=GHOST_USER_ID,
+            username=settings.admin_username,
+            display_name=settings.admin_display_name or settings.admin_username,
+            password=password,
+        )
+    if outcome == "claimed":
+        logger.warning(
+            "Initial administrator %r created from the v0.5 account: it owns all the existing data. "
+            "Sign in, then remove NUAGE_ADMIN_PASSWORD from .env.",
+            settings.admin_username,
+        )
+    elif outcome == "created":
+        logger.warning(
+            "Initial administrator %r created. Sign in, then remove NUAGE_ADMIN_PASSWORD from .env.",
+            settings.admin_username,
+        )
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Code run once at startup (before ``yield``) and once at shutdown (after).
 
-    On shutdown we close every pooled database connection cleanly, so
-    PostgreSQL does not keep orphan sessions open.
+    At startup: create the initial administrator if needed. On shutdown we
+    close every pooled database connection cleanly, so PostgreSQL does not
+    keep orphan sessions open.
     """
+    await ensure_initial_admin()
     yield
     await engine.dispose()
 
@@ -57,11 +94,19 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Nuage Libre API",
     description="Self-hosted private cloud and AI chat backed by a local Ollama engine.",
-    version="0.5.1",
+    version="0.6.0",
     lifespan=lifespan,
 )
 
+# Refuse cross-origin POST / PATCH / DELETE before any route runs (app/csrf.py).
+app.add_middleware(SameOriginMiddleware)
+
+# Public routes: health (status dot, container healthcheck) and the
+# authentication routes themselves. Every other /api route requires a
+# signed-in user (app/auth.py), and /api/users an administrator.
 app.include_router(health.router)
+app.include_router(auth.router)
+app.include_router(users.router)
 app.include_router(chat.router)
 app.include_router(conversations.router)
 app.include_router(models.router)

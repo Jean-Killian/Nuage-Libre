@@ -11,12 +11,20 @@ Test strategy
   never to the real storage folder on the Lexar disk.
 - Every test starts with empty tables and an empty storage folder, so tests
   never depend on each other.
+- Authentication is NOT bypassed: the ``client`` fixture sends a real
+  signed session token (``Authorization: Bearer``) for the seed account
+  (the former Ghost User, administrator after the startup bootstrap), and
+  ``act_as`` switches to another account's token. Every request therefore
+  goes through ``app.auth.get_current_user`` exactly as in production.
+  Tokens are signed with a random key generated for the test session, so
+  a token produced by the tests is worthless against the real server.
 
 Run:  venv/bin/pytest -v
 """
 
 import json
 import os
+import secrets
 import shutil
 import tempfile
 from pathlib import Path
@@ -43,6 +51,9 @@ os.environ["NUAGE_DATABASE_URL"] = TEST_DB_URL
 # end of the session), so tests can never write to, or wipe, real files.
 TEST_STORAGE_DIR = Path(tempfile.mkdtemp(prefix="nuage-libre-test-storage-"))
 os.environ["NUAGE_STORAGE_DIR"] = str(TEST_STORAGE_DIR)
+# A signing key of the test session only (environment variables win over
+# .env): the real key of .env is never used, and tests never need it.
+os.environ["NUAGE_SECRET_KEY"] = secrets.token_urlsafe(48)
 
 import httpx  # noqa: E402  (imports below must come after the environment setup)
 import pytest  # noqa: E402
@@ -50,11 +61,13 @@ from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
-from app.auth import GHOST_USER_ID, get_current_user_id  # noqa: E402
+from app.auth import GHOST_USER_ID, GHOST_USERNAME, get_current_user_id  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.database import engine  # noqa: E402
 from app.dependencies import get_ollama_client  # noqa: E402
 from app.main import app  # noqa: E402
+from app.models import LOCKED_PASSWORD_HASH  # noqa: E402
+from app.security import create_access_token, hash_password  # noqa: E402
 from app.services.ollama_client import ChatChunk, ModelInfo, OllamaError  # noqa: E402
 
 
@@ -122,13 +135,22 @@ async def clean_tables():
     RESTRICT would refuse to delete their owner or their folder), then
     folders (sub-folders follow by CASCADE), then conversations (messages
     follow by CASCADE), then every user except the Ghost User, who is part
-    of the schema (seeded by the migration).
+    of the schema (seeded by the migrations). The Ghost User itself is put
+    back in the state the migrations leave it in (locked administrator),
+    since the bootstrap tests claim it.
     """
     async with engine.begin() as conn:
         await conn.execute(text("DELETE FROM files"))
         await conn.execute(text("DELETE FROM folders"))
         await conn.execute(text("DELETE FROM conversations"))
         await conn.execute(text("DELETE FROM users WHERE id <> :ghost"), {"ghost": GHOST_USER_ID})
+        await conn.execute(
+            text(
+                "UPDATE users SET username = :name, display_name = :name, password_hash = :locked, "
+                "role = 'admin', is_active = true, token_version = 0 WHERE id = :ghost"
+            ),
+            {"name": GHOST_USERNAME, "locked": LOCKED_PASSWORD_HASH, "ghost": GHOST_USER_ID},
+        )
     yield
 
 
@@ -165,11 +187,29 @@ def override_settings():
     app.dependency_overrides.pop(get_settings, None)
 
 
+def bearer(user_id, token_version: int = 0) -> dict[str, str]:
+    """Authorization header carrying a valid session token for ``user_id``."""
+    token = create_access_token(user_id, token_version, get_settings())
+    return {"Authorization": f"Bearer {token}"}
+
+
 @pytest.fixture
-async def client(fake_ollama):
-    """HTTP client calling the app in-process (no network, no running server)."""
+async def anonymous_client(fake_ollama):
+    """HTTP client calling the app in-process (no network, no running
+    server), WITHOUT any credentials: what a visitor who is not signed in sends."""
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        yield c
+
+
+@pytest.fixture
+async def client(fake_ollama):
+    """HTTP client signed in as the seed account (the former Ghost User,
+    an administrator): what the existing tests of every feature use."""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test", headers=bearer(GHOST_USER_ID)
+    ) as c:
         yield c
 
 
@@ -179,25 +219,52 @@ def parse_events(response: httpx.Response) -> list[dict]:
 
 
 @pytest.fixture
-def act_as():
-    """Make the API believe the caller is another user: ``act_as(user_id)``.
+def act_as(client):
+    """Make ``client`` sign in as another account: ``act_as(user_id)``.
 
-    It replaces ``get_current_user_id`` exactly as JWT authentication will
-    in v0.6, which proves the routes rely on that single seam.
+    It replaces the client's session token with a real, signed token of
+    that account: the request goes through the complete authentication
+    (signature, account lookup, active flag, token version), not around it.
     """
 
-    def _act_as(user_id):
+    def _act_as(user_id, token_version: int = 0):
+        client.headers.update(bearer(user_id, token_version))
+
+    return _act_as
+
+
+@pytest.fixture
+def override_user_id():
+    """Bypass authentication and force the id the routes receive.
+
+    Only for the rare test that needs an id NO account has (a real token
+    of a missing account is refused with 401 by get_current_user).
+    """
+
+    def _override(user_id):
         app.dependency_overrides[get_current_user_id] = lambda: user_id
 
-    yield _act_as
+    yield _override
     app.dependency_overrides.pop(get_current_user_id, None)
 
 
-async def create_user(username: str):
-    """Insert a second user directly in the database and return its id."""
+async def create_user(
+    username: str, *, role: str = "user", password: str | None = None, display_name: str | None = None
+):
+    """Insert an account directly in the database and return its id.
+
+    Without ``password`` the account is locked (it can still be used with
+    ``act_as``, which needs no password): hashing with Argon2 costs tens of
+    milliseconds, only the login tests pay for it.
+    """
+    password_hash = await hash_password(password) if password else LOCKED_PASSWORD_HASH
     async with engine.begin() as conn:
         return await conn.scalar(
-            text("INSERT INTO users (username) VALUES (:name) RETURNING id"), {"name": username}
+            text(
+                "INSERT INTO users (username, display_name, password_hash, role) "
+                "VALUES (:name, :display, :hash, :role) RETURNING id"
+            ),
+            {"name": username, "display": display_name or username, "hash": password_hash, "role": role},
         )
 
 

@@ -1,7 +1,7 @@
 # Tool configuration (the app is not packaged; dependencies are in requirements*.txt).
 [project]
 name = "nuage-libre"
-version = "0.5.1"
+version = "0.6.0"
 description = "Self-hosted private cloud and AI chat backed by local LLMs."
 requires-python = ">=3.12"
 
@@ -27,4 +27,6 @@ ignore = ["B008"]  # FastAPI's Depends() in default arguments is the intended pa
 # S101: assert is the normal way to write pytest tests.
 # ASYNC240: tests read the files they uploaded with plain pathlib calls; there
 # are no concurrent requests to protect in a test, unlike in the application.
-"tests/*" = ["S101", "ASYNC240"]
+# S105/S106: the tests create throw-away accounts with literal passwords
+# ("correct horse battery staple") in a throw-away database: not secrets.
+"tests/*" = ["S101", "ASYNC240", "S105", "S106"]

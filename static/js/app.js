@@ -227,7 +227,9 @@
     // h3: the page title (h1) is the brand, the chat panel is an h2.
     const title = document.createElement('h3');
     title.className = 'welcome-title';
-    title.textContent = 'Hello! I am your little cloud.';
+    // Greets the signed-in person by name (js/auth.js), as plain text.
+    const user = window.NuageAuth.user;
+    title.textContent = user ? `Hello ${user.display_name}! I am your little cloud.` : 'Hello! I am your little cloud.';
 
     const subtitle = document.createElement('p');
     subtitle.className = 'welcome-subtitle';
@@ -971,8 +973,16 @@
   // ----------------------------------------------------------------- init
   showWelcome();
   autoResize();
-  loadModels();
-  refreshConversationList();
-  checkHealth();
-  setInterval(checkHealth, 30000);
+  // Data is loaded once a session is open (js/auth.js): before that, every
+  // request would only get a 401 answer.
+  window.NuageAuth.ready.then(() => {
+    if (currentConversationId === null) showWelcome(); // now with the person's name
+    // Measured again now that the workspace is displayed: while the login
+    // screen was shown, the text area had no size (display: none).
+    autoResize();
+    loadModels();
+    refreshConversationList();
+    checkHealth();
+    setInterval(checkHealth, 30000);
+  });
 })();

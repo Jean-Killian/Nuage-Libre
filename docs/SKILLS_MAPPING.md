@@ -12,8 +12,8 @@ Status: ✅ evidence exists · 🟡 partial · ❌ not started
 | CP | Evidence in this repository | Status | Missing |
 |---|---|---|---|
 | **CP1** Installer et configurer son environnement de travail | Python venv, `requirements*.txt`, Podman + `compose.yaml`, `.env` config, Ruff, VS Code Remote-SSH over Tailscale, Bazzite server setup | ✅ | Screenshot/description of the dev setup in the report |
-| **CP2** Développer des interfaces utilisateur | `static/` (HTML + 4 CSS + 5 JS files): own visual identity (mascot, cloud bubbles), 3 themes built on design tokens, Canvas animation, **split-screen workspace** (file manager + chat, 3 view modes animated with CSS grid, **container queries**, `inert` hidden panel), **drag & drop upload** with progress bars, cancel and keyboard alternative, **folders** (breadcrumb, browser history, focus management, inline creation form, whole-folder upload with the File System Entry API), **chat that follows the answer without stealing the scroll** (intent read from wheel / touch / keys), soft glows (`overflow-clip-margin`), responsive (phone fallback), streaming display, model menu, Markdown rendering, ARIA (radio group, `role="switch"`, `progressbar`, `aria-disabled`, `aria-live`), keyboard support, `prefers-reduced-motion`, contrast-checked colours, XSS-safe rendering, no CDN (`docs/ARCHITECTURE.md` §4.10, `docs/CLOUD_STORAGE.md` §6) | ✅ | Figma mock-ups of the 3 themes, full RGAA audit |
-| **CP3** Développer des composants métier | `app/services/chat_service.py` (orchestration, transaction), `ollama_client.py` (protocol, typed errors), `file_service.py` (upload rules, disk-then-database consistency with compensation, download policy), `file_policy.py` (pure, unit-tested rules: names, MIME types, safe preview), `folder_service.py` (ownership, depth, name conflicts settled by the database on a race), `auth.py` (identity seam), Pydantic validation, defensive error handling | ✅ | Authentication module (v0.6) |
+| **CP2** Développer des interfaces utilisateur | `static/` (HTML + 4 CSS + 5 JS files): own visual identity (mascot, cloud bubbles), 3 themes built on design tokens, Canvas animation, **split-screen workspace** (file manager + chat, 3 view modes animated with CSS grid, **container queries**, `inert` hidden panel), **drag & drop upload** with progress bars, cancel and keyboard alternative, **folders** (breadcrumb, browser history, focus management, inline creation form, whole-folder upload with the File System Entry API), **chat that follows the answer without stealing the scroll** (intent read from wheel / touch / keys), soft glows (`overflow-clip-margin`), responsive (phone fallback), streaming display, model menu, Markdown rendering, ARIA (radio group, `role="switch"`, `progressbar`, `aria-disabled`, `aria-live`), keyboard support, `prefers-reduced-motion`, contrast-checked colours, XSS-safe rendering, no CDN (`docs/ARCHITECTURE.md` §4.10, `docs/CLOUD_STORAGE.md` §6); **v0.6**: login screen (three themes, show/hide password, password-manager friendly), account menu (disclosure pattern), native `<dialog>` for "Manage users" and "Change password", one `data-auth` attribute switching the screens, a single `fetch()` interception point for ended sessions | ✅ | Figma mock-ups of the 3 themes, full RGAA audit |
+| **CP3** Développer des composants métier | `app/services/chat_service.py` (orchestration, transaction), `ollama_client.py` (protocol, typed errors), `file_service.py` (upload rules, disk-then-database consistency with compensation, download policy), `file_policy.py` (pure, unit-tested rules: names, MIME types, safe preview), `folder_service.py` (ownership, depth, name conflicts settled by the database on a race), `auth.py` (identity seam), Pydantic validation, defensive error handling; **v0.6**: `user_service.py` (sign-in in constant time, password change with revocation, RBAC rules, no self lock-out, initial administrator claiming the existing data), `account_policy.py` (pure, NIST-based password policy), `security.py` (Argon2id in a worker thread, JWT HS256) | ✅ | Authentication module (v0.6) |
 | **CP4** Contribuer à la gestion d'un projet informatique | VS Code Kanban board (`.vscode/vscode-kanban.json`), Git history, roadmap in README | 🟡 | Regular small commits, sprint/iteration notes, retrospective |
 
 ## AT2 — Concevoir et développer une application sécurisée organisée en couches
@@ -22,8 +22,8 @@ Status: ✅ evidence exists · 🟡 partial · ❌ not started
 |---|---|---|---|
 | **CP5** Analyser les besoins et maquetter une application | Persona & empathy map, functional tree, user flow (`01_Project_Management/`), HTML prototype (`04_UI_Mockup/`) | 🟡 | Use-case diagram, Figma screens, user stories with acceptance criteria |
 | **CP6** Définir l'architecture logicielle | `docs/ARCHITECTURE.md`: layers, dependency injection, sequence diagrams, design decisions; `docs/CLOUD_STORAGE.md`: storage architecture (bytes on disk / index in PostgreSQL), streaming upload justified by a measurement (tmpfs), "seam" pattern for future authentication, eco-design (constant memory, no double write) | ✅ | Deployment diagram (v0.9) |
-| **CP7** Concevoir et mettre en place une base de données relationnelle | `docs/DATABASE.md`: business rules R1–R19, MCD (with a reflexive association), MLD, MPD with `users`, `files` and `folders` (tree as an adjacency list, **composite foreign keys** keeping a tree within one owner, `UNIQUE NULLS NOT DISTINCT`); FK with deliberate `CASCADE` vs `RESTRICT`, `UNIQUE`, `CHECK` constraints (path traversal stopped in the database), composite indexes matching the queries; roles with least privilege; verified rights (as `nuage_app`) | ✅ | Test data set (seed script) |
-| **CP8** Développer des composants d'accès aux données SQL et NoSQL | `app/repositories/`: parameterised queries scoped by owner, eager loading, transactions; `file_storage.py`: file-system data access (atomic write, `fsync`, containment check); `folder_repository.py`: bounded recursive query (`WITH RECURSIVE`) for the path of a folder, aggregate query with `FILTER` for the totals; Alembic migrations including two data migrations (`UPDATE … FROM` backfill; Ghost User seed + nullable → backfill → NOT NULL), tested on a non-empty database and for reversibility | 🟡 | NoSQL/vector part: pgvector embeddings for RAG (v0.7) |
+| **CP7** Concevoir et mettre en place une base de données relationnelle | `docs/DATABASE.md`: business rules R1–R19, MCD (with a reflexive association), MLD, MPD with `users`, `files` and `folders` (tree as an adjacency list, **composite foreign keys** keeping a tree within one owner, `UNIQUE NULLS NOT DISTINCT`); FK with deliberate `CASCADE` vs `RESTRICT`, `UNIQUE`, `CHECK` constraints (path traversal stopped in the database), composite indexes matching the queries; roles with least privilege; verified rights (as `nuage_app`); **v0.6**: rules R20–R24, `users` extended (role `CHECK`, lower-case username `CHECK`, `token_version`), hand-written data migration `a1f4c2e9b7d3` (nullable → backfill → NOT NULL) applied to the real database with zero data loss | ✅ | Test data set (seed script) |
+| **CP8** Développer des composants d'accès aux données SQL et NoSQL | `app/repositories/`: parameterised queries scoped by owner, eager loading, transactions; `file_storage.py`: file-system data access (atomic write, `fsync`, containment check); `folder_repository.py`: bounded recursive query (`WITH RECURSIVE`) for the path of a folder, aggregate query with `FILTER` for the totals; Alembic migrations including two data migrations (`UPDATE … FROM` backfill; Ghost User seed + nullable → backfill → NOT NULL), tested on a non-empty database and for reversibility; **v0.6**: `user_repository.py`; tests with real signed tokens instead of bypassing authentication | 🟡 | NoSQL/vector part: pgvector embeddings for RAG (v0.7) |
 
 ## AT3 — Préparer le déploiement d'une application sécurisée
 
@@ -49,9 +49,24 @@ Status: ✅ evidence exists · 🟡 partial · ❌ not started
   `<img onerror=…>` would run JavaScript. DOMPurify strips it (test T-SEC-03).
 - **Why validate the model name if Ollama would refuse it anyway?** Defence in
   depth: never forward an unchecked client value to an internal service (allow-list).
-- **What is not secure yet?** No authentication; access relies on Tailscale only.
-  Planned for v0.6 (Argon2 hashing, JWT). The *authorisation* part (each user only
-  reaches their own data) already exists and is tested.
+- **What is not secure yet?** Sign-in attempts are not rate-limited (each one
+  costs an Argon2 hash, and only Tailscale peers reach the server), and the
+  server owner can read every account's files on disk (self-hosting without
+  per-user encryption). Authentication itself (v0.6) is done: ARCHITECTURE §4.17.
+- **Why a JWT in a cookie and not in `localStorage`?** `HttpOnly`: JavaScript
+  cannot read it, so an XSS flaw cannot steal the session (checked in a real
+  browser: `document.cookie` is empty). And the browser sends it by itself with
+  `<a>`, `<img>`, PDF and video requests, which cannot carry a JavaScript header.
+- **A JWT cannot be revoked: how do you sign someone out?** Every request
+  re-reads the account (one primary-key lookup): a deactivated account is
+  refused at once, and a password change increments `token_version`, which
+  every older token carries in its `ver` claim (tests T-AUTH-09/12, T-ADM-06).
+- **Why 401, 403 and 404?** 401 = not signed in; 403 = signed in but not an
+  administrator; 404 = someone else's resource, answered exactly like a missing
+  one so that an id is never confirmed (IDOR).
+- **How did you migrate the existing data to the first account?** The admin of
+  `.env` *claims* the Ghost User's row at startup: same UUID, so 18
+  conversations, 68 files and 11 folders became theirs without moving a row.
 - **Why three themes?** Design tokens: components only use CSS variables, a
   theme is one block of values. The *Mode Pro* exists for a technical audience;
   the creative themes show the product's identity.
@@ -63,10 +78,10 @@ Status: ✅ evidence exists · 🟡 partial · ❌ not started
   `trust: false` and expansion limits (a macro bomb is stopped). Test T-SEC-05.
 - **Is the animated sky wasteful?** One canvas, animated only while the night
   theme is visible and the tab is active; disabled with "reduce motion".
-- **You have no login: why a `user_id` everywhere?** The "Ghost User" strategy: the
-  data model and every query are already multi-user; only `get_current_user_id()`
-  will change for JWT (the *seam*). Tests impersonate a second user and prove the
-  isolation (T-USER-03/04).
+- **Why was there a `user_id` everywhere before any login?** The "Ghost User"
+  strategy (v0.5): the data model and every query were multi-user first; only
+  `get_current_user_id()` changed for JWT in v0.6 (the *seam*), and no data table
+  had to change.
 - **Why not FastAPI's `UploadFile`?** Measured: `/tmp` is a tmpfs (RAM) on this
   server, and Starlette spools every upload there first. Streaming the raw body
   writes once, straight to the data disk, in constant memory; and it makes uploads

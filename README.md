@@ -28,7 +28,16 @@ document or answer ever leaves the machine.
 
 ## Features
 
-**Available (v0.5.1)**
+**Available (v0.6)**
+
+- 🔐 **Accounts and sign-in**: each person has their own account and only ever
+  sees their own conversations, files and folders (administrators included).
+  Login screen in the sky (three themes), session in an `HttpOnly` cookie (JWT),
+  passwords hashed with Argon2id, "Change password" from the account menu. No
+  public sign-up: an **administrator** creates accounts (temporary password,
+  role *Member* or *Admin*) and can deactivate them, from a "Manage users"
+  dialog. The first administrator comes from `.env` and inherits all the data
+  created before v0.6. Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §4.17.
 
 - 🗂️ **Private cloud**: drag & drop files (or pick them) into the file manager;
   they are streamed straight to the server's 2 TB disk, listed, viewable in the
@@ -42,10 +51,10 @@ document or answer ever leaves the machine.
 - 🪟 **Split-screen workspace**: file manager on the left, chat on the right, and
   three views (*Split* 50/50, *Chat* full screen, *Files* full screen) with an
   animated transition; the choice is remembered. On a phone, one panel at a time.
-- 👥 **Multi-user foundation ("Ghost User")**: every conversation and file has an
-  owner and every query is filtered by it; until login exists (v0.6), the owner is
-  a built-in "Ghost User". Adding authentication will not require a database
-  refactoring.
+- 👥 **Multi-user from the database up**: every conversation, file and folder
+  has an owner and every query is filtered by it (since v0.5, with a built-in
+  "Ghost User"); authentication (v0.6) plugged into that design without
+  changing a single data table.
 - 🧠 **RAG preparation**: uploading only *stores* a file (`is_vectorized = false`);
   an "Add to AI memory" button (inactive until v0.7) and a "RAG context" switch in
   the chat prepare the next step.
@@ -76,8 +85,8 @@ document or answer ever leaves the machine.
   choice is remembered. Respects the OS "reduce motion" setting.
 - 🔒 **Zero third-party request**: libraries and fonts are served locally.
 
-**Planned**: authentication (JWT), RAG (the model answers using my own files),
-accessibility audit, deployment pipeline. See the [Roadmap](#roadmap).
+**Planned**: RAG (the model answers using my own files), accessibility audit,
+deployment pipeline. See the [Roadmap](#roadmap).
 
 ---
 
@@ -91,14 +100,14 @@ responsibility and only talks to the layer directly below it.
    │  HTTP + JSON / NDJSON stream
    ▼
 ┌──────────────────────────────────────────────────────────────┐
-│ Presentation layer   app/routers/        HTTP, validation     │
-│                      app/schemas.py      (Pydantic DTOs)      │
+│ Presentation layer   app/routers/        HTTP, validation    │
+│                      app/schemas.py      (Pydantic DTOs)     │
 ├──────────────────────────────────────────────────────────────┤
-│ Business layer       app/services/       chat logic, Ollama   │
-│                                          client, file rules   │
+│ Business layer       app/services/       chat logic, Ollama  │
+│                                          client, file rules  │
 ├──────────────────────────────────────────────────────────────┤
-│ Data access layer    app/repositories/   all SQL queries,     │
-│                      app/models.py       file storage (disk)  │
+│ Data access layer    app/repositories/   all SQL queries,    │
+│                      app/models.py       file storage (disk) │
 └──────────────────────────────────────────────────────────────┘
    │ asyncpg (pool)          │ files                │ HTTP (NDJSON)
    ▼                         ▼                      ▼
@@ -107,8 +116,9 @@ responsibility and only talks to the layer directly below it.
 ```
 
 The identity of the caller (`user_id`) is provided to every route by one
-dependency, `get_current_user_id()` in `app/auth.py`: the Ghost User today,
-a verified JWT in v0.6.
+dependency, `get_current_user_id()` in `app/auth.py`: it verifies the session
+token (cookie or `Authorization: Bearer`) and re-reads the account on every
+request (deactivated or revoked → 401).
 
 How one chat message flows through the system:
 
@@ -131,7 +141,7 @@ sequenceDiagram
         O-->>S: {thinking|content}
         S-->>B: {"type":"thinking"|"content", "text":...}
     end
-    S->>DB: BEGIN; INSERT user msg + answer; COMMIT
+    S->>DB: one transaction: INSERT user msg + answer, then COMMIT
     S-->>B: {"type":"done", token_count, generation_ms}
 ```
 
@@ -185,6 +195,10 @@ venv/bin/pip install -r requirements-dev.txt
 cp .env.example .env
 # Replace every "change-me" with a strong random password:
 python3 -c "import secrets; print(secrets.token_urlsafe(24))"
+# NUAGE_SECRET_KEY (signs the sessions, at least 32 characters):
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+# Then choose NUAGE_ADMIN_USERNAME and NUAGE_ADMIN_PASSWORD (12+ characters):
+# the first administrator, created at the first start.
 chmod 600 .env
 ```
 
@@ -207,8 +221,12 @@ venv/bin/alembic upgrade head
 venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-- Web UI: <http://127.0.0.1:8000>
-- Interactive API docs (Swagger): <http://127.0.0.1:8000/docs>
+- Web UI: <http://127.0.0.1:8000>: sign in with `NUAGE_ADMIN_USERNAME` /
+  `NUAGE_ADMIN_PASSWORD`, change the password from the account menu, then
+  remove `NUAGE_ADMIN_PASSWORD` from `.env` (it is only read while no
+  administrator exists).
+- Interactive API docs (Swagger): <http://127.0.0.1:8000/docs> (call
+  `POST /api/auth/login` there first: the browser then keeps the session cookie).
 
 To reach it from another device over Tailscale, listen on the Tailscale
 interface only (not `0.0.0.0`, which would also expose it to the local network):
@@ -238,6 +256,12 @@ validated by [`app/config.py`](app/config.py).
 | `NUAGE_MIN_FREE_DISK_BYTES` | `2147483648` (2 GiB) | Free space that must remain on the disk after an upload |
 | `NUAGE_OLLAMA_READ_TIMEOUT` | `300` | Seconds to wait between two tokens |
 | `NUAGE_SQL_ECHO` | `false` | Log every SQL statement (learning/debugging) |
+| `NUAGE_SECRET_KEY` | **required** | Signs the session tokens (HS256); ≥ 32 characters; changing it signs everybody out |
+| `NUAGE_ACCESS_TOKEN_TTL_MINUTES` | `720` (12 h) | Lifetime of a session |
+| `NUAGE_COOKIE_SECURE` | `false` | Send the session cookie over HTTPS only (turn on behind HTTPS) |
+| `NUAGE_ADMIN_USERNAME` | `admin` | Initial administrator (only used while no administrator can sign in) |
+| `NUAGE_ADMIN_DISPLAY_NAME` | the username | Name shown for the initial administrator |
+| `NUAGE_ADMIN_PASSWORD` | – | Its password (12+ characters); remove it from `.env` after the first sign-in |
 
 ### Why the Q4_K_M model?
 
@@ -264,7 +288,15 @@ Full interactive documentation is generated by FastAPI at `/docs`.
 
 | Method | Route | Description | Success |
 |---|---|---|---|
-| `GET` | `/api/health` | Status of Ollama and PostgreSQL | 200 |
+| `GET` | `/api/health` | Status of Ollama and PostgreSQL (public) | 200 |
+| `POST` | `/api/auth/login` | Sign in (`username`, `password`): sets the `HttpOnly` session cookie (public) | 200 / 401 / 422 |
+| `POST` | `/api/auth/token` | Sign in for API clients: returns a Bearer token, no cookie (public) | 200 / 401 / 422 |
+| `POST` | `/api/auth/logout` | Delete the session cookie | 204 |
+| `GET` | `/api/auth/me` | The signed-in account (`id`, `username`, `display_name`, `role`) | 200 / 401 |
+| `POST` | `/api/auth/password` | Change my password (other sessions are signed out) | 204 / 400 / 422 |
+| `GET` | `/api/users` | All accounts (**admin**) | 200 / 403 |
+| `POST` | `/api/users` | Create an account: `username`, `display_name`, temporary `password`, `role` (**admin**) | 201 / 403 / 409 / 422 |
+| `PATCH` | `/api/users/{id}` | Rename, change role, (de)activate, reset password (**admin**; not on oneself for role / active) | 200 / 403 / 404 / 409 / 422 |
 | `GET` | `/api/models` | Installed chat models (smallest first, default flagged) | 200 / 503 |
 | `POST` | `/api/chat` | Send a message, receive an NDJSON stream | 200 / 404 / 422 / 503 |
 | `GET` | `/api/conversations?limit=50` | List conversations, most recent first | 200 |
@@ -278,8 +310,12 @@ Full interactive documentation is generated by FastAPI at `/docs`.
 | `GET` | `/api/folders?parent_id=…` | Sub-folders of a folder (root if absent), by name | 200 / 404 |
 | `GET` | `/api/folders/{id}` | One folder and its path from the root (breadcrumb) | 200 / 404 |
 
-All routes act on behalf of the caller (the Ghost User for now): another
-user's conversation, file or folder answers 404.
+Every route except `/api/health`, `/api/auth/login`, `/api/auth/token` and
+`/api/auth/logout` requires a session (**401** otherwise); `/api/users`
+requires the admin role (**403** otherwise). All routes act on behalf of the
+caller: another user's conversation, file or folder answers **404**, for
+administrators too. `POST`, `PATCH` and `DELETE` requests coming from another
+origin are refused (**403**, `Origin` check).
 
 `POST /api/chat` body:
 
@@ -312,14 +348,15 @@ and nothing is saved.
 ## Tests
 
 ```bash
-venv/bin/pytest -v           # 159 tests, ~2 seconds, no GPU needed
+venv/bin/pytest -v           # 215 tests, ~6 seconds, no GPU needed
 venv/bin/ruff check .        # lint (incl. security rules)
 venv/bin/ruff format --check .
 ```
 
 The tests run against a dedicated `nuage_libre_test` database (never the real
 one), store uploads in a temporary folder (never the real storage) and replace
-Ollama with a fake, deterministic model. The full test plan,
+Ollama with a fake, deterministic model. Authentication is not bypassed: the
+tests send real signed tokens, and real Argon2id hashes for the sign-in tests. The full test plan,
 with the requirement covered by each test, is in [docs/TEST_PLAN.md](docs/TEST_PLAN.md).
 
 ---
@@ -329,14 +366,18 @@ with the requirement covered by each test, is in [docs/TEST_PLAN.md](docs/TEST_P
 ```
 NuageLibre/
 ├── app/
-│   ├── main.py                 # FastAPI app: routers + static files
-│   ├── auth.py                 # identity of the caller (Ghost User, JWT later)
+│   ├── main.py                 # FastAPI app: routers, Origin check, initial admin, static files
+│   ├── auth.py                 # who is calling: get_current_user, require_admin (RBAC)
+│   ├── security.py             # Argon2id hashing, JWT create/verify (pure functions)
+│   ├── csrf.py                 # refuse cross-origin POST/PATCH/DELETE (Origin check)
 │   ├── config.py               # typed settings from env / .env
 │   ├── database.py             # async engine, connection pool, sessions
 │   ├── dependencies.py         # dependency injection wiring
 │   ├── models.py               # ORM tables (User, Conversation, Message, Folder, StoredFile)
 │   ├── schemas.py              # API input/output DTOs (Pydantic)
 │   ├── routers/                # presentation layer (HTTP routes)
+│   │   ├── auth.py             # sign in / out, me, change password
+│   │   ├── users.py            # account management (admin only)
 │   │   ├── chat.py
 │   │   ├── conversations.py
 │   │   ├── files.py            # private cloud: upload, list, summary, download
@@ -344,6 +385,8 @@ NuageLibre/
 │   │   ├── health.py
 │   │   └── models.py           # model menu
 │   ├── services/               # business layer
+│   │   ├── user_service.py     # sign-in, passwords, accounts, initial administrator
+│   │   ├── account_policy.py   # pure rules: usernames, display names, password policy
 │   │   ├── chat_service.py     # chat orchestration + persistence
 │   │   ├── file_service.py     # upload / download rules, disk + DB consistency
 │   │   ├── file_policy.py      # pure rules: file and folder names, MIME types, safe preview
@@ -351,14 +394,17 @@ NuageLibre/
 │   │   ├── model_catalog.py    # installed models, allow-list validation
 │   │   └── ollama_client.py    # Ollama HTTP protocol
 │   └── repositories/           # data access layer
+│       ├── user_repository.py  # SQL on the users table
 │       ├── conversation_repository.py
 │       ├── file_repository.py  # SQL on the files table
 │       ├── folder_repository.py # SQL on the folders table (recursive path query)
 │       └── file_storage.py     # the only code touching the storage folder
 ├── static/
 │   ├── index.html              # web UI structure (single page)
-│   ├── css/                    # themes.css (tokens + 3 themes), app.css (layout, chat), files.css, markdown.css
+│   ├── css/                    # themes.css (tokens + 3 themes), app.css (layout, chat), files.css,
+│   │                           # auth.css (login, account menu, dialogs), markdown.css
 │   ├── js/                     # app.js (chat), files.js (file manager), layout.js (split-screen),
+│   │                           # auth.js (session, login), admin.js (manage users),
 │   │                           # theme.js (switcher), sky.js (animated skies)
 │   ├── fonts/                  # Nunito woff2, served locally (+ licence, SHA256SUMS)
 │   └── vendor/                 # pinned third-party JS/CSS (+ README, SHA256SUMS)
@@ -382,6 +428,10 @@ Measures implemented so far (details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE
 
 | Threat | Mitigation |
 |---|---|
+| Anyone reaching the server | Sign-in required on every data route (401); sessions in an `HttpOnly`, `SameSite=Lax` cookie (JWT HS256, 12 h, revocable at once); Tailscale VPN in front |
+| Stolen password database | Argon2id hashes (salted, 64 MiB memory-hard), never the passwords |
+| Guessing which usernames exist | Same message and same duration for every failed sign-in (dummy Argon2 hash) |
+| A member managing accounts | Role-based access control: `/api/users` is admin-only (403) |
 | SQL injection | Only parameterised queries (SQLAlchemy); tested by `T-SEC-01` |
 | Compromised app destroying data | App DB role `nuage_app` limited to SELECT/INSERT/UPDATE/DELETE: no DROP, no ALTER, no CREATE |
 | Database exposed on the network | PostgreSQL port bound to `127.0.0.1` only |
@@ -391,7 +441,7 @@ Measures implemented so far (details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE
 | Access to another user's data (IDOR) | Every query filtered by `user_id`; foreign keys (composite for folders: a file or folder can only go into a folder of the same owner); 404 (not 403) for someone else's id; tested with a second user |
 | Path traversal (`../../etc/passwd`) | Disk paths built only from server UUIDs; typed ids; `CHECK` constraint in the database; containment check after `resolve()` (symlinks included) |
 | Stored XSS via an uploaded HTML/SVG file | Inline display only for script-free types, text shown as `text/plain`, `nosniff`, CSP `sandbox`; everything else downloaded |
-| Cross-site upload (CSRF) | Raw-body protocol with a custom header → CORS preflight, never granted; multipart refused; folder creation accepts JSON only |
+| Cross-site requests (CSRF) | `SameSite=Lax` cookie; `Origin` check on every POST / PATCH / DELETE (other sites and other ports of the machine refused); raw-body upload with a custom header and JSON-only bodies → CORS preflight, never granted; multipart refused |
 | Malicious archive (zip bomb, zip slip) | Not applicable by design: folders are recreated by the browser and each file uploaded on its own; the server never extracts an archive |
 | Disk / RAM exhaustion by uploads | Size limit checked before reading, `Content-Length` required, free-disk reserve, streaming in constant memory |
 | Compromised CDN / supply chain | Front-end libraries and fonts vendored and pinned, with SHA-256 checksums |
@@ -403,9 +453,11 @@ Measures implemented so far (details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE
 | Data inconsistency | Foreign key + `ON DELETE CASCADE`, `CHECK` constraint, atomic transactions |
 | GPU out-of-memory | Q4_K_M model + explicit `num_ctx` + bounded history |
 
-Known gaps, next on the roadmap: **no user authentication yet** (access is
-currently protected only by the Tailscale network; the authorisation logic,
-"each user only reaches their own data", is already in place and tested).
+Known gaps: no rate limiting of sign-in attempts (each one costs an Argon2
+hash, and only Tailscale peers can reach the server); the storage folder sits
+inside the owner's Samba share, so the server owner can see every account's
+(opaque) files on disk: move `NUAGE_STORAGE_DIR` out of the share for a
+stricter separation. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §4.17 and §5.1.
 
 ---
 
@@ -419,7 +471,8 @@ currently protected only by the Tailscale network; the authorisation logic,
 - [x] v0.5 — Private cloud (file storage, split-screen UI) + multi-user foundation (Ghost User)
 - [x] v0.5.1 — Folders (create, browse, upload whole folders), chat that follows the answer without
   stealing the scroll, softer glows, interface always revalidated after an update
-- [ ] v0.6 — Authentication (JWT replacing the Ghost User, Argon2 password hashing)
+- [x] v0.6 — Accounts: sign-in (JWT in an `HttpOnly` cookie, Argon2id), roles admin / member,
+  account management, login screen; the Ghost User's data handed over to the first administrator
 - [ ] v0.7 — RAG: "Add to AI memory" (text extraction, embeddings in pgvector, sources cited)
 - [ ] v0.8 — Accessibility audit (RGAA)
 - [ ] v0.9 — Containerised app, CI pipeline (GitHub Actions: lint, tests, image build)

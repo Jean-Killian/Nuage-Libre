@@ -169,6 +169,10 @@
   /* On/off switch (RAG). */
   --switch-off-bg: rgba(30, 41, 59, 0.18);
   --switch-knob: #ffffff;
+
+  /* Accounts (v0.6): veil behind modal dialogs, positive messages. */
+  --backdrop: rgba(30, 64, 120, 0.22);
+  --success-text: #047857;            /* 5.5:1 on white */
 }
 
 /* ---- Thème 2: Ciel de Nuit -------------------------------------------------
@@ -248,6 +252,9 @@
 
   --switch-off-bg: rgba(148, 163, 184, 0.32);
   --switch-knob: #f8fafc;
+
+  --backdrop: rgba(2, 6, 23, 0.62);
+  --success-text: #6ee7b7;
 }
 
 /* ---- Thème 3: Mode Pro -----------------------------------------------------
@@ -325,4 +332,7 @@
 
   --switch-off-bg: #cbd5e1;
   --switch-knob: #ffffff;
+
+  --backdrop: rgba(15, 23, 42, 0.38);
+  --success-text: #047857;
 }

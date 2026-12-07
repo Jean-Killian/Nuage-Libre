@@ -667,6 +667,9 @@
 
   /** Human message for a failed request ({"detail": "..."} from FastAPI). */
   function uploadError(xhr) {
+    // XMLHttpRequest does not go through the fetch() wrapper of js/auth.js:
+    // report an ended session to it directly (it shows the login screen).
+    if (xhr.status === 401) window.NuageAuth.sessionEnded();
     const detail = xhr.response && xhr.response.detail;
     return typeof detail === 'string' ? detail : `Upload failed (HTTP ${xhr.status}).`;
   }
@@ -1046,6 +1049,9 @@
   });
 
   // ----------------------------------------------------------------- init
-  loadFolder(folderFromAddress());
-  refreshSummary();
+  // Wait for a signed-in session (js/auth.js) before asking for any file.
+  window.NuageAuth.ready.then(() => {
+    loadFolder(folderFromAddress());
+    refreshSummary();
+  });
 })();

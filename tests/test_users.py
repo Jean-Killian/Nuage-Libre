@@ -1,8 +1,9 @@
-"""Multi-user foundation: the Ghost User and the isolation between users.
+"""Multi-user foundation: the seed account (Ghost User) and the isolation between users.
 
-There is no login yet, but the data model and every query are already
-multi-user. These tests prove it by impersonating a second user through the
-same seam that JWT authentication will use (``get_current_user_id``).
+The data model and every query have been multi-user since v0.5. Since
+v0.6 these tests switch between accounts with REAL signed session tokens
+(``act_as``), so the isolation is proven through the complete
+authentication path. Authentication itself is tested in tests/test_auth.py.
 """
 
 import importlib.util
@@ -14,30 +15,43 @@ from sqlalchemy.exc import IntegrityError
 
 from app.auth import GHOST_USER_ID, GHOST_USERNAME
 from app.database import engine
+from app.models import LOCKED_PASSWORD_HASH
 from tests.conftest import ROOT, create_user, parse_events, upload
 
 
-def load_ghost_migration():
-    """Import the migration that seeds the Ghost User, as a plain module."""
-    (path,) = (ROOT / "migrations" / "versions").glob("*-c3e9a1d4b7f2_*.py")
-    spec = importlib.util.spec_from_file_location("ghost_migration", path)
+def load_migration(revision: str):
+    """Import one migration script as a plain module."""
+    (path,) = (ROOT / "migrations" / "versions").glob(f"*-{revision}_*.py")
+    spec = importlib.util.spec_from_file_location(f"migration_{revision}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
 async def test_ghost_user_is_seeded_with_the_hard_coded_id():
-    """T-USER-01: the Ghost User row exists, and the id frozen in the migration
-    is still the one hard-coded in app/auth.py."""
+    """T-USER-01: the seed account (Ghost User) exists, locked and administrator
+    after the migrations, and the ids and marker frozen in the two migrations
+    are still the ones of the application code."""
     async with engine.connect() as conn:
-        username = await conn.scalar(text("SELECT username FROM users WHERE id = :id"), {"id": GHOST_USER_ID})
+        row = (
+            await conn.execute(
+                text("SELECT username, password_hash, role, is_active FROM users WHERE id = :id"),
+                {"id": GHOST_USER_ID},
+            )
+        ).one()
 
-    assert username == GHOST_USERNAME
-    assert load_ghost_migration().GHOST_USER_ID == GHOST_USER_ID
+    assert row.username == GHOST_USERNAME
+    assert row.password_hash == LOCKED_PASSWORD_HASH  # nobody can sign in as the Ghost User
+    assert row.role == "admin"
+    assert load_migration("c3e9a1d4b7f2").GHOST_USER_ID == GHOST_USER_ID
+    auth_migration = load_migration("a1f4c2e9b7d3")
+    assert auth_migration.GHOST_USER_ID == GHOST_USER_ID
+    assert auth_migration.LOCKED_PASSWORD_HASH == LOCKED_PASSWORD_HASH
 
 
-async def test_new_data_belongs_to_the_ghost_user(client):
-    """T-USER-02: without authentication, conversations and files are owned by the Ghost User."""
+async def test_new_data_belongs_to_the_signed_in_user(client):
+    """T-USER-02: conversations and files are owned by the account of the
+    session token (here the seed account, which the administrator claims)."""
     conversation_id = parse_events(await client.post("/api/chat", json={"message": "Hi"}))[0]["id"]
     file_id = (await upload(client)).json()["id"]
 
@@ -115,5 +129,9 @@ async def test_usernames_are_unique():
     with pytest.raises(IntegrityError, match="uq_users_username"):
         async with engine.begin() as conn:
             await conn.execute(
-                text("INSERT INTO users (id, username) VALUES (:id, 'ghost')"), {"id": uuid.uuid4()}
+                text(
+                    "INSERT INTO users (id, username, display_name, password_hash) "
+                    "VALUES (:id, 'ghost', 'Ghost 2', '!')"
+                ),
+                {"id": uuid.uuid4()},
             )
